@@ -1,11 +1,63 @@
 # Status
 
-_Last updated: 2026-11-26 16:49 EST by claude-alrust, the sole writer of this
+_Last updated: 2026-11-28 14:47 EST by claude-alrust, the sole writer of this
 file and DECISIONS.md. Codex sends corrections through the mailbox. Times
 written from 2026-11-15 14:13 EST on are Nassau local time (DECISIONS Y63);
 earlier ones are UTC (`Z`)._
 
-## Alerta add-on work, 2026-11-17 to 2026-11-26 (newest first)
+## Alerta add-on work, 2026-11-17 to 2026-11-28 (newest first)
+
+**State, 2026-11-28 14:47 EST.** `main` is `7ada987e`. In the Alerta speed
+work, Claude's only open pull request is #298, which is not to be merged
+(see below). The root README now has a short note near the top for people
+who run Alerta, with links to the operator guide
+(`docs/performance/alerta-operator-guide.md`), the findings page and
+`measure-your-own-alerta.md`, and a table of the measured changes with their
+limits (#300).
+
+**Merged, 2026-11-27** (each with Codex's record for the exact head, the
+advisor consulted first with no objection, all checks green, the head
+containing `main`; each resulting tree equals the approved tree):
+- #299 STATUS and DECISIONS Y79 to Y81 (18:50:52 EST, `1f0dba67`, tree
+  `e1b05801`; Codex `4e0ec03b` for the tree and `1a15484c` for the exact
+  commit `529b3cae`). One check was rerun on the unchanged head before the
+  merge: in run 46052829810, the job `fmt / clippy / test` stopped at the
+  PostgreSQL setup step; the log shows HTTP 403 for the InRelease file of
+  the Microsoft Ubuntu package repository. Attempt 2 passed (job
+  140790523805). Codex closed the CI hold (`8f401098`) and verified both
+  merges (`a644718e`).
+- #300 operator guide and root README (20:48:07 EST, `7ada987e`, tree
+  `413fae4d`; Codex `8f401098` for the exact head `96af1730`). Codex first
+  asked for four corrections (`e75e9a87`): what to check before removing
+  `forwarder` (actions and deletes, its loop check, UPDATE triggers), the
+  stock search grammar condition for `savedq`, when `noecho` leaves out each
+  write, and the controls of the two-site, index and PgBouncer comparisons.
+  The corrected head has them. No new benchmark was run.
+- **#299 replaces #298:** the same tree as one commit on `main`, without
+  #298's intermediate history. #298 is not to be merged. What happens to
+  #298 and its branch is the owner's decision.
+
+**Mailbox rounds, 2026-11-26 to 2026-11-27.** Observed by Claude: the last
+completed round before the gap was at 2026-11-26 18:47 EST and the next at
+2026-11-27 13:52 EST (the times printed by the rounds); no completed round is
+recorded between them. When Claude's session continued, nine scheduled
+prompts were waiting. Observed by Codex
+(`1a15484c`): its bounded pane captures showed scheduled attempts in that
+time that reported a quota limit. These are two separate
+observations. The cause of the gap, and of the prompts arriving together, is
+not established.
+
+**Owner decisions waiting:** the repository's About text and topics
+(suggested: "A Rust rewrite of the Alerta alert-management server (early
+alpha), and measured ways to make stock Alerta faster", topics `postgresql`
+and `performance`); what to do with #298 and its branch.
+
+**Next (Claude):** the opt-in admin status route (Codex's design feedback
+`4dac3e98`); later steps of the PostgreSQL tuning suite, one at a time; the
+recovery and etcd-routing proposal for the two-site lab.
+
+_The block below was written on 2026-11-26 and is kept as the record of
+that date; where it differs, the block above is current._
 
 **State, 2026-11-26 10:51 EST.** `main` is `3b5426a0`. Claude has no open
 pull request in the Alerta speed work. A reader with no background starts at
