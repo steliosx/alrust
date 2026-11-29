@@ -186,7 +186,7 @@ import run_lab  # noqa: E402
 from run_lab import HOST, SITES, percentile, wait_until  # noqa: E402
 
 ADDON = HERE.parent / "alerta_fast.py"
-ADDON_BLOB = "a8ea47300222215a40b17b8b9b44f796e5b9affb"
+ADDON_BLOB = "f71c47aef6c540f087eb10de42c1bad218335db3"
 PLUGINS = "remote_ip,reject,heartbeat,blackout,forwarder"
 # arm: (route, run_lab feature, ALERTA_FAST the processes must have)
 ARMS = {"L": ("local", "safe", "safe"),

@@ -11,7 +11,8 @@ reuse, nolog, onecount and nosentry, which leave every write of Alerta as
 it is. `hot` changes when and how surely two counters are written,
 `noecho` leaves out a write that changes nothing, and `savedq` keeps the
 SQL of searches in the worker's memory, so each is never on unless it is
-named: ALERTA_FAST=safe,hot,noecho,savedq.
+named: ALERTA_FAST=safe,hot,noecho,savedq. `page` adds one route and is
+never on unless it is named.
   reuse     One PostgreSQL connection per worker thread, kept between
             requests, in place of a new connection per request. A request
             ends with ROLLBACK (Alerta commits its own writes), so no open
@@ -166,6 +167,37 @@ named: ALERTA_FAST=safe,hot,noecho,savedq.
             For example, set ALERTA_FAST=safe,alertlinks. Custom model URL
             helpers keep their behavior. Unusual IDs and bases use Alerta's
             original helper. The alert and history models share one prefix.
+  page      OPT-IN. An admin status route for this add-on:
+            GET /management/fastpath, JSON. What it returns is a fixed list:
+            the state of each patch in this worker, counts since this worker
+            started, whether the forwarder plugin is listed and whether it
+            has a destination, and hints. No query or search text, no part
+            of DATABASE_URL, no key, no alert, no plugin name other than
+            forwarder, no exception text.
+            Who: a caller that Alerta itself authenticates (its own
+            permission check) with admin:management, and with a login, and
+            not bound to a customer. Everyone else gets a fixed answer, 401
+            or 403, and no part of the page. The answers are `private,
+            no-store`. A CORS preflight is a matter of the deployment.
+            Start: the route is not registered, and none of its counters is
+            installed, when AUTH_REQUIRED is off, when SECRET_KEY is empty or
+            Alerta's shipped default (a token signed with that public value
+            would be believed), or when the path is taken; one log line
+            says which. If the configuration becomes that way later, the
+            route refuses every request.
+            A proxy that Alerta trusts (AUTH_PROXY) decides who the caller
+            is: only a proxy that removes those headers from its clients may
+            reach this route. That is Alerta's trust, not this file's.
+            `page` counts calls in the paths it names, so a server with it
+            on is not the server of any published number. Limits: a
+            connection that was dropped at the end of a request shows as
+            `opened`, not `replaced`; code that calls the module's own
+            _orig_update_tags or _orig_update_attributes is counted as a
+            write of the call that is running; Alerta's own 405 and its
+            list of routes (GET /) are Alerta's, not this file's. The page
+            logs only at the start, before any request (a log line written
+            during a request carries the request's URL, with a key in it).
+            An AuthProxy header that is present and blank is refused.
   nolog     Alerta formats every SQL statement for a debug message before
             the logger checks its level. Skip that unless DEBUG is on.
   onecount  The list and the count read severity and status totals with
@@ -198,7 +230,7 @@ import threading
 import time
 
 SAFE = ("reuse", "nolog", "onecount", "nosentry")
-ALL = SAFE + ("hot", "noecho", "savedq", "alertlinks", "fastdates")
+ALL = SAFE + ("hot", "noecho", "savedq", "alertlinks", "fastdates", "page")
 FEATURES = set()
 for _name in os.environ.get("ALERTA_FAST", "safe").split(","):
     if _name == "safe":
@@ -210,12 +242,25 @@ for _name in os.environ.get("ALERTA_FAST", "safe").split(","):
 MAX_AGE = float(os.environ.get("ALERTA_FAST_CONN_MAX_AGE", "300"))
 FLUSH_SECONDS = float(os.environ.get("ALERTA_FAST_FLUSH_SECONDS", "1.0"))
 log = logging.getLogger("alerta.fast")
+_expected = {}  # patch -> [(owner, attribute, what the patch put there)], with `page` only
+
+
+def _record(name, *bindings):
+    """For `page`: what a patch installed, by identity (a function's module
+    does not say which function it is). Without `page` nothing is kept."""
+    if "page" in FEATURES:
+        _expected.setdefault(name, []).extend((owner, attr, vars(owner)[attr]) for owner, attr in bindings)
+
 
 from flask import g, has_request_context, request  # noqa: E402
 from psycopg2 import extensions as _ext  # noqa: E402
 
+_nosentry_state = ("not_applicable", "sentry_dsn_set")
 if "nosentry" in FEATURES and not os.environ.get("SENTRY_DSN"):
     import sys
+    # Alerta's own call is made when alerta.app is imported: too late if it is there.
+    _nosentry_state = (("on", "applied_at_start") if "alerta.app" not in sys.modules
+                       else ("not_applicable", "imported_before"))
     import sentry_sdk
 
     _sdk_init = sentry_sdk.init
@@ -314,6 +359,7 @@ if "reuse" in FEATURES:
     _require(Backend, "get_db", "teardown_db", "connect")
     Backend.get_db = _get_db
     Backend.teardown_db = _teardown_db
+    _record("reuse", (Backend, "get_db"), (Backend, "teardown_db"))
 
 # -------------------------------------------------------------------- hot
 
@@ -428,6 +474,7 @@ if "hot" in FEATURES:
     Backend.update_key_last_used = _update_key_last_used
     _metrics.Timer.stop_timer = _stop_timer
     _metrics.Counter.inc = _inc
+    _record("hot", (Backend, "update_key_last_used"), (_metrics.Timer, "stop_timer"), (_metrics.Counter, "inc"))
 
 # ----------------------------------------------------------------- noecho
 
@@ -469,6 +516,7 @@ if "noecho" in FEATURES:
 
     Backend.update_tags = _noecho_update_tags
     Backend.update_attributes = _noecho_update_attributes
+    _record("noecho", (Backend, "update_tags"), (Backend, "update_attributes"))
 
 # ----------------------------------------------------------------- savedq
 
@@ -587,6 +635,7 @@ if "savedq" in FEATURES:
         savedq_disable("QueryParser.parse or one of the parser's functions is not Alerta's at start-up")
     else:
         _qp.QueryParser.parse = _savedq_parse
+        _record("savedq", (_qp.QueryParser, "parse"))
 
 # ------------------------------------------------------------------ nolog
 
@@ -599,6 +648,7 @@ if "nolog" in FEATURES:
             _orig_log(self, cursor, query, vars)
 
     Backend._log = _log
+    _record("nolog", (Backend, "_log"))
 
 # --------------------------------------------------------------- onecount
 
@@ -627,6 +677,7 @@ if "onecount" in FEATURES:
 
     Backend.get_counts_by_severity = lambda self, query=None: _counts(self, query, "severity")
     Backend.get_counts_by_status = lambda self, query=None: _counts(self, query, "status")
+    _record("onecount", (Backend, "get_counts_by_severity"), (Backend, "get_counts_by_status"))
 
 # ------------------------------------------------------------- alertlinks
 
@@ -707,6 +758,7 @@ if "alertlinks" in FEATURES:
         for _model in (_alert_model, _history_model):
             if _model.absolute_url is _original_url:
                 _model.absolute_url = _alert_link
+                _record("alertlinks", (_model, "absolute_url"))
 
 # -------------------------------------------------------------------- app
 
@@ -797,5 +849,277 @@ if "fastdates" in FEATURES:
         provider_type.dumps = AppDumps()
         return True
 
-    if not _install_fastdates(app.json):
+    if _install_fastdates(app.json):
+        _record("fastdates", (_format.AlertaJsonProvider, "dumps"))
+    else:
         log.warning("alerta_fast: fastdates skipped for a customized HTTP JSON provider or formatter")
+
+# ------------------------------------------------------------------- page
+
+if "page" in FEATURES:
+    import json
+    import re
+
+    import alerta.settings as _settings
+    from alerta.auth.decorators import permission as _permission
+    from alerta.models.enums import Scope as _Scope
+    from alerta.models.permission import Permission as _Permission
+    from flask import current_app as _current_app
+    from jwt import PyJWTError as _PyJWTError
+    from psycopg2 import Error as _PgError
+    from werkzeug.exceptions import NotFound as _NotFound
+
+    _PAGE_PATH = "/management/fastpath"
+    # Its own logger: savedq writes the reason of savedq_disable(), which can
+    # be the site's own text, on "alerta.fast". Fixed codes only, here, and
+    # only at the start (never in a request, where a log line carries the URL).
+    _page_log = logging.getLogger("alerta.fast.page")
+    _PAGE_OK = object()
+    _PAGE_HEADER = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+    _PAGE_ANSWERS = {401: {"status": "error", "message": "authentication required"},
+                     403: {"status": "error", "message": "forbidden"},
+                     503: {"status": "error", "message": "unavailable"}}
+    _PAGE_NOTE = ("Counts are of this worker since it started, and include only the paths that page "
+                  "counts. No published number covers a server with page on. A hint is not a diagnosis.")
+    _SAVEDQ_REASONS = {
+        "savedq_disable() was called": "disabled_by_code",
+        "the parser's grammar object or one of its functions was replaced": "parser_replaced",
+        "QueryParser.parse or one of the parser's functions is not Alerta's at start-up": "parser_changed_at_start"}
+    _page_lock = threading.Lock()
+    _page_worker = {}
+
+    def _page_start():
+        """This worker's identity and counters; again in a forked child, which
+        shares neither with its parent."""
+        global _page_lock
+        _page_lock = threading.Lock()
+        _page_worker.update(
+            id=os.urandom(8).hex(), start=time.monotonic(),
+            savedq=dict(savedq_stats) if "savedq" in FEATURES else {},
+            counts={"reuse": {"opened": 0, "kept": 0, "replaced": 0},
+                    "reuse_own_auth": {"opened": 0, "kept": 0, "replaced": 0},
+                    "page_own": {"undecided": 0, "failed": 0},
+                    "noecho": {"tags_written": 0, "tags_left_out": 0,
+                               "attributes_written": 0, "attributes_left_out": 0}})
+
+    def _page_count(group, key):
+        with _page_lock:
+            _page_worker["counts"][group][key] += 1
+
+    def _page_unsafe():
+        """Why the configuration does not allow the route, or None."""
+        if not app.config.get("AUTH_REQUIRED"):
+            return "auth_required_off"
+        key = app.config.get("SECRET_KEY")
+        if not isinstance(key, str) or not key.strip() or key in ("changeme", _settings.SECRET_KEY):
+            return "secret_key"
+        return None
+
+    def _page_refused():
+        why = _page_unsafe()
+        if why is None and "alerta_fast_page" in app.view_functions:
+            why = "path_taken"
+        if why is None:
+            try:
+                app.url_map.bind("localhost").match(_PAGE_PATH, method="GET")
+                why = "path_taken"
+            except _NotFound:
+                pass
+            except Exception:  # another method, or a redirect: the path is a site's
+                why = "path_taken"
+        return why
+
+    def _page_answer(code, body):
+        answer = _current_app.response_class(json.dumps(body, sort_keys=True), status=code,
+                                             mimetype="application/json")
+        names = ["Authorization", "X-API-Key", "Cookie"]
+        for option in ("AUTH_PROXY_USER_HEADER", "AUTH_PROXY_ROLES_HEADER"):
+            name = _current_app.config.get(option)
+            if isinstance(name, str) and _PAGE_HEADER.fullmatch(name):
+                names.append(name)
+        answer.headers["Cache-Control"] = "private, no-store"
+        answer.headers["Vary"] = ", ".join(names)
+        answer.headers["X-Content-Type-Options"] = "nosniff"
+        return answer
+
+    # Alerta's own decorator decides, around a function that does nothing, so
+    # no count, probe or cached answer can run inside it.
+    _page_authorize = _permission(_Scope.admin_management)(lambda: _PAGE_OK)
+
+    def _page_admin():
+        """Did Alerta's check end with an identity of the whole installation?
+        Some of its paths call the function without one (AUTH_REQUIRED off,
+        ALLOW_READONLY, the App Engine cron header)."""
+        login, customers, scopes = g.get("login"), g.get("customers"), g.get("scopes")
+        return (isinstance(login, str) and bool(login.strip())
+                and type(customers) is list and not customers
+                and isinstance(scopes, (list, tuple)) and bool(scopes)
+                and all(isinstance(scope, str) for scope in scopes)
+                and _Permission.is_in_scope(_Scope.admin_management, list(scopes)))
+
+    def _page_decide():
+        for name in ("login", "user_id", "customers", "scopes"):
+            g.pop(name, None)  # an application context that is held open keeps the last caller
+        g._alerta_fast_page = True  # the connection that this check uses is counted apart
+        proxy = _current_app.config.get("AUTH_PROXY_USER_HEADER")
+        if (_current_app.config.get("AUTH_PROXY") and isinstance(proxy, str) and proxy in request.headers
+                and not request.headers[proxy].strip()):
+            return 403  # Alerta takes a blank name as a user's, and users made by it have a blank email
+        try:
+            return 200 if _page_authorize() is _PAGE_OK and _page_admin() else 403
+        except Exception as e:
+            # Alerta's connect() ends a failed connection with RuntimeError. Any other
+            # fault is refused as a bad credential: the answer must not tell one
+            # account from another.
+            if isinstance(e, (_PgError, RuntimeError)):
+                _page_count("page_own", "undecided")
+                return 503
+            return 403 if getattr(e, "code", None) == 403 else 401
+        finally:
+            g.pop("_alerta_fast_page", None)
+
+    def _page_there(owner, attr, there):
+        """Is the object still what Alerta gets? For the database class: also
+        on the class of Alerta's own object, and not shadowed on it."""
+        if owner is Backend:
+            db = alerta.app.db
+            return getattr(type(db), attr, None) is there and attr not in vars(db)
+        return vars(owner).get(attr) is there
+
+    def _page_states():
+        states = {}
+        for name in ALL:
+            state, reason = "off", "not_named"
+            if name in FEATURES:
+                bound = [_page_there(owner, attr, there) for owner, attr, there in _expected.get(name, ())]
+                if name == "page":
+                    state, reason = "on", "registered"
+                elif name == "nosentry":
+                    state, reason = _nosentry_state
+                elif name == "savedq" and not savedq_state["on"]:
+                    state, reason = "off", _SAVEDQ_REASONS.get(savedq_state["why_off"], "other")
+                elif not bound:
+                    state, reason = "refused", "not_installed"
+                elif not all(bound):
+                    state, reason = "replaced", "binding_changed"
+                elif name == "alertlinks" and len(bound) < 2:
+                    state, reason = "partial", "some_targets_only"
+                else:
+                    state, reason = "on", "installed"
+            states[name] = {"named": name in FEATURES, "state": state, "reason": reason}
+        return states
+
+    def _page_forwarder():
+        plugins = app.config.get("PLUGINS")
+        listed = isinstance(plugins, (list, tuple)) and "forwarder" in plugins
+        # Alerta's plugin reads the environment first, then its configuration.
+        value = os.environ["FWD_DESTINATIONS"] if "FWD_DESTINATIONS" in os.environ else app.config.get("FWD_DESTINATIONS")
+        return listed, bool(value) and value != "[]"
+
+    def _page_body():
+        with _page_lock:
+            counts = {group: dict(values) for group, values in _page_worker["counts"].items()}
+        listed, destination = _page_forwarder()
+        counters = {name: counts[name] for name in ("reuse", "reuse_own_auth", "noecho")
+                    if name.split("_")[0] in FEATURES}
+        counters["page_own"] = counts["page_own"]
+        if "savedq" in FEATURES:
+            base = _page_worker["savedq"]
+            counters["savedq"] = {k: v - base.get(k, 0) for k, v in dict(savedq_stats).items()}
+        hints = []
+        if listed and not destination and "noecho" not in FEATURES:
+            hints.append({"code": "forwarder_without_destination",
+                          "text": "forwarder is listed and has no destination, and noecho is off: the tag and "
+                                  "attribute writes of each receive change nothing. Measured for one fixed "
+                                  "duplicate and the default plugins, see the report. A hypothesis here.",
+                          "report": "docs/performance/2026-11-21-fastpath-bench.md"})
+        return {"status": "ok", "schema": 1, "scope": "one worker", "worker": _page_worker["id"],
+                "uptime_seconds": int(time.monotonic() - _page_worker["start"]), "note": _PAGE_NOTE,
+                "patches": _page_states(), "counters": counters,
+                "configuration": {"forwarder_listed": listed, "forwarder_has_destination": destination,
+                                  "pooler": "unknown"},
+                "database": "not read by this version", "hints": hints}
+
+    def _page_view():
+        if _page_unsafe() is not None:
+            return _page_answer(403, _PAGE_ANSWERS[403])
+        code = _page_decide()
+        if code != 200:
+            return _page_answer(code, _PAGE_ANSWERS[code])
+        try:
+            return _page_answer(200, _page_body())
+        except Exception:
+            _page_count("page_own", "failed")
+            return _page_answer(503, _PAGE_ANSWERS[503])
+
+    def _page_install():
+        """The counting wrappers, on targets that this file put there and that
+        are still there."""
+        def rebind(name, owner, attr, wrapper):
+            _expected[name] = [(o, a, wrapper) if (o, a) == (owner, attr) else (o, a, there)
+                               for o, a, there in _expected[name]]
+            setattr(owner, attr, wrapper)
+
+        def present(name, owner, attr):
+            return any(o is owner and a == attr and vars(o).get(a) is there
+                       for o, a, there in _expected.get(name, ()))
+
+        if present("reuse", Backend, "get_db"):
+            get_db = Backend.get_db
+
+            def counted_get_db(self):
+                if "db" in g:
+                    return get_db(self)
+                before = getattr(_local, "conn", None)
+                if before is not None and _local.pid != os.getpid():
+                    before = None
+                conn = get_db(self)
+                _page_count("reuse_own_auth" if g.get("_alerta_fast_page") else "reuse",
+                            "kept" if conn is before else ("replaced" if before is not None else "opened"))
+                return conn
+
+            rebind("reuse", Backend, "get_db", counted_get_db)
+
+        if present("noecho", Backend, "update_tags") and present("noecho", Backend, "update_attributes"):
+            # One mark for each call that is running, in the thread that runs
+            # it: nested calls and other threads do not see it.
+            frames = threading.local()
+
+            def wrap(attr, original_name, what):
+                patched, original = vars(Backend)[attr], globals()[original_name]
+
+                def marked(*args, **kwargs):  # Alerta's own update ran
+                    stack = getattr(frames, what, None)
+                    if stack:
+                        stack[-1] = True
+                    return original(*args, **kwargs)
+
+                def counted(*args, **kwargs):
+                    stack = frames.__dict__.setdefault(what, [])
+                    stack.append(False)
+                    done = False
+                    try:
+                        result = patched(*args, **kwargs)
+                        done = True
+                        return result
+                    finally:
+                        ran = stack.pop()
+                        if done:
+                            _page_count("noecho", f"{what}_{'written' if ran else 'left_out'}")
+
+                globals()[original_name] = marked
+                rebind("noecho", Backend, attr, counted)
+
+            wrap("update_tags", "_orig_update_tags", "tags")
+            wrap("update_attributes", "_orig_update_attributes", "attributes")
+
+        app.add_url_rule(_PAGE_PATH, endpoint="alerta_fast_page", view_func=_page_view, methods=["GET"],
+                         provide_automatic_options=False)
+
+    _page_why = _page_refused()
+    if _page_why is not None:
+        _page_log.warning("alerta_fast: page is not registered: %s", _page_why)
+    else:
+        _page_start()
+        os.register_at_fork(after_in_child=_page_start)
+        _page_install()

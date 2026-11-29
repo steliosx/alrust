@@ -33,4 +33,4 @@ SUMS
 /usr/sbin/varnishd -V
 "$BENCH_ALERTA_VENV/bin/patroni" --version
 # The add-on is main's scripts/bench/alerta_fast.py (placement.py checks the same blob).
-[[ $(git hash-object scripts/bench/alerta_fast.py) == a8ea47300222215a40b17b8b9b44f796e5b9affb ]]
+[[ $(git hash-object scripts/bench/alerta_fast.py) == f71c47aef6c540f087eb10de42c1bad218335db3 ]]
