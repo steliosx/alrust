@@ -1241,6 +1241,8 @@ def main():
         dbs.update(cache_suite.databases(sys.modules[__name__]))
     if PGTUNE:
         dbs[("pgtune-plan",)] = pgtune_suite.PLAN_DB
+        for key, arm in pgtune_suite.LIST_KEYS.items():
+            dbs[(key,)] = pgtune_suite.list_plan.LIST_DBS[arm]
     for arm in ARMS if compare else []:
         safe = arm.replace("-", "_")
         dbs[(arm, "read")] = f"bench_read_{safe}"
@@ -1335,6 +1337,8 @@ def main():
             print(f"summary failed: {e!r}", file=sys.stderr)
     if not all_ok:
         sys.exit("a correctness check, or a cell of the cache or pg19 suite, failed; see results.json")
+    if record.get("pgtune", {}).get("list", {}).get("problems"):
+        sys.exit(f"pgtune list plan (Stage A): {record['pgtune']['list']['problems']}")
     if record.get("pgtune", {}).get("pair_changes_error"):
         sys.exit(f"pgtune pair changes failed: {record['pgtune']['pair_changes_error']}")
     if not cells_ok:
