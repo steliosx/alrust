@@ -181,9 +181,8 @@ never on unless it is named.
             no-store`. A CORS preflight is a matter of the deployment.
             Start: the route is not registered, and none of its counters is
             installed, when AUTH_REQUIRED is off, when SECRET_KEY is empty or
-            Alerta's shipped default (a token signed with that public value
-            would be believed), or when the path is taken; one log line
-            says which. If the configuration becomes that way later, the
+            Alerta's shipped default (that value is public), or when the
+            path is taken; one log line says which. If the configuration becomes that way later, the
             route refuses every request.
             A proxy that Alerta trusts (AUTH_PROXY) decides who the caller
             is: only a proxy that removes those headers from its clients may

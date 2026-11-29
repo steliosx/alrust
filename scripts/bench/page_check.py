@@ -10,13 +10,15 @@ Each part runs in new processes; PAGE_ADDON_DIR checks the add-on of
 another directory (the workflow uses it for changed copies, which must
 fail).
 
-off      Two settings without `page` (safe; safe,hot,noecho,savedq) in this
-         add-on and in the base blob. Every function of the module (and
+off      Three settings without `page` (safe; safe,hot,noecho,savedq; all
+         patches but page) in this add-on and in the base blob. Every function of the module (and
          every attribute that a patch puts on Alerta's classes) has the
          same code in both, compared by co_code, names and constants, so
          line numbers do not matter. The only new function is `_record`.
          Four requests (the alert list, the count, the route list and a
          missing route) have byte-equal answers, and the route is absent.
+         Two differences are taken out first: the order of the methods in
+         the route list (Alerta joins a set) and the 404 body (request id).
 refuse   AUTH_REQUIRED off; SECRET_KEY empty; SECRET_KEY = Alerta's
          default; a route that already has the path. Each: the route is
          not registered, none of the counting wrappers is installed, one
@@ -34,14 +36,21 @@ matrix   Authorization: no credential, unknown key, malformed and wrong
          credential's text is in no body or header, and nothing is written
          on "alerta.fast.page" during a request. Headers on 200, 401 and
          403. HEAD is refused as GET; POST and OPTIONS are Alerta's 405.
-         The hint for a forwarder without a destination is there.
+         The hint for a forwarder without a destination is there. A
+         database fault during the check, and a fault while the page is
+         made: 503, the fixed body, counted, nothing of the fault shown.
 counters reuse (opened, kept, replaced, and the route's own authentication
          apart), noecho (tags and attributes, written and left out, with
          nested calls, an exception, and 8 threads while the route is
          read), savedq, a fork.
 states   the state and reason of every patch, and a binding that was
          replaced after the start; the recursive set of JSON keys is the
-         fixed list; the only log text is fixed codes.
+         fixed list, and every value is a boolean, an integer, the worker's
+         id or a text of a fixed set. Canary texts in DATABASE_URL, in a
+         forwarder destination, in an alert and in a search are nowhere in
+         the answer. The site's own text given to savedq_disable() is on
+         the logger "alerta.fast" (as before this patch) and not on
+         "alerta.fast.page".
 
 Exit status 1 on any failure.
 """
@@ -75,6 +84,32 @@ KEYS = {"status", "schema", "scope", "worker", "uptime_seconds", "note", "patche
 def child_main(mode, addon, out):
     sys.path.insert(0, addon)
     globals()["mode_" + mode](out)
+
+
+# Every text that the answer may hold, written here and not read from the add-on.
+TEXTS = {
+    "ok", "one worker", "unknown", "not read by this version",
+    "on", "off", "refused", "replaced", "partial", "not_applicable",
+    "not_named", "registered", "applied_at_start", "sentry_dsn_set", "imported_before", "disabled_by_code",
+    "parser_replaced", "parser_changed_at_start", "other", "not_installed", "binding_changed", "some_targets_only",
+    "installed", "forwarder_without_destination", "docs/performance/2026-11-21-fastpath-bench.md",
+    "Counts are of this worker since it started, and include only the paths that page counts. No published number "
+    "covers a server with page on. A hint is not a diagnosis.",
+    "forwarder is listed and has no destination, and noecho is off: the tag and attribute writes of each receive "
+    "change nothing. Measured for one fixed duplicate and the default plugins, see the report. A hypothesis here."}
+
+
+def bad_values(value, key=None):
+    """The values that are not a boolean, an integer, the worker's id or a text of TEXTS."""
+    if isinstance(value, dict):
+        return [b for k, v in value.items() for b in bad_values(v, k)]
+    if isinstance(value, list):
+        return [b for v in value for b in bad_values(v, key)]
+    if type(value) in (bool, int) or (type(value) is str and value in TEXTS):
+        return []
+    if key == "worker" and type(value) is str and len(value) == 16 and set(value) <= set("0123456789abcdef"):
+        return []
+    return [f"{key}: {value!r}"]
 
 
 # ------------------------------------------------------------------ off
@@ -135,13 +170,14 @@ def mode_off(out):
 # --------------------------------------------------------------- helpers
 
 class Log:
-    """What a logger was given, in full (message and arguments)."""
+    """What one logger itself was given, in full (not what its children pass up)."""
 
     def __init__(self, name):
         import logging
         self.lines = []
         handler = logging.Handler()
-        handler.emit = lambda r: self.lines.append(r.getMessage() + (str(r.exc_info) if r.exc_info else ""))
+        handler.emit = lambda r: r.name == name and self.lines.append(
+            r.getMessage() + (str(r.exc_info) if r.exc_info else ""))
         logging.getLogger(name).addHandler(handler)
 
 
@@ -317,6 +353,39 @@ def mode_matrix(out):
     hints = client.get(PATH, headers={"X-API-Key": admin}).get_json()["hints"]
     if [h["code"] for h in hints] != ["forwarder_without_destination"]:
         problems.append(f"hints {hints}")
+    good = client.get(PATH, headers={"X-API-Key": admin}).get_json()
+    if bad_values(good):
+        problems.append(f"values outside the list: {bad_values(good)}")
+    # Faults. Their text has the canary; check() looks for it in the answer.
+    import psycopg2
+    counts = good["counters"]["page_own"]
+
+    def own():
+        return client.get(PATH, headers={"X-API-Key": admin}).get_json()["counters"]["page_own"]
+
+    def boom(error):
+        def raises(*a, **k):
+            raise error
+        return raises
+
+    for name, error in (("database fault", psycopg2.OperationalError(CANARY)),
+                        ("no connection", RuntimeError(CANARY))):
+        get_key, af.Backend.get_key = af.Backend.get_key, boom(error)
+        try:
+            check(name, {"X-API-Key": admin}, 503)
+        finally:
+            af.Backend.get_key = get_key
+        now = own()
+        if now != {**counts, "undecided": counts["undecided"] + 1}:
+            problems.append(f"{name}: counters {counts} to {now}")
+        counts = now
+    counting, af._page_body = af._page_body, boom(ValueError(CANARY))
+    try:
+        check("page fault", {"X-API-Key": admin}, 503)
+    finally:
+        af._page_body = counting
+    if own() != {**counts, "failed": counts["failed"] + 1}:
+        problems.append("page fault: not counted")
     if client.open(PATH, method="OPTIONS").status_code != 405:
         problems.append("OPTIONS is not 405")
     # The configuration becomes unsafe after the start.
@@ -477,13 +546,28 @@ def mode_states(out):
     import alerta_fast as af
     from alerta.models.key import ApiKey
     app, problems = af.app, []
-    log = Log("alerta.fast.page")
+    log, existing = Log("alerta.fast.page"), Log("alerta.fast")
     with app.app_context():
         key = ApiKey(user="s-admin", scopes=["admin"], text="page check")
         key.create()
     head = {"X-API-Key": key.key}
     client = app.test_client()
-    body = client.get(PATH, headers=head).get_json()
+    r = client.post("/alert", headers=head, json={"resource": "st", "event": "PageCheck", "environment": "Production",
+                                                  "severity": "minor", "service": ["check"], "text": CANARY})
+    if r.status_code != 201:
+        problems.append(f"POST /alert gave {r.status_code}")
+    if client.get("/alerts", headers=head, query_string={"q": "text:" + CANARY}).status_code != 200:
+        problems.append("the search failed")
+    if CANARY not in app.config["DATABASE_URL"] or CANARY not in str(app.config["FWD_DESTINATIONS"]):
+        problems.append("a canary is not in the configuration")
+    r = client.get(PATH, headers=head)
+    body = r.get_json()
+    if CANARY in r.get_data(as_text=True) + str(list(r.headers)):
+        problems.append("a canary is in the answer")
+    if bad_values(body):
+        problems.append(f"values outside the list: {bad_values(body)}")
+    if body["configuration"] != {"forwarder_listed": True, "forwarder_has_destination": True, "pooler": "unknown"}:
+        problems.append(f"configuration {body['configuration']}")
     seen = walk_keys(body, set())
     if seen != KEYS - {"code", "text", "report"}:  # no hint here: those three are in the matrix
         problems.append(f"keys: extra {sorted(seen - KEYS)}, missing {sorted(KEYS - {'code', 'text', 'report'} - seen)}")
@@ -506,8 +590,13 @@ def mode_states(out):
     state = client.get(PATH, headers=head).get_json()["patches"]["savedq"]
     if state != {"named": True, "state": "off", "reason": "other"}:
         problems.append(f"savedq after savedq_disable: {state}")
-    if any(CANARY in line for line in log.lines):
-        problems.append("site text is on the page's logger")
+    r = client.get(PATH, headers=head)
+    if CANARY in r.get_data(as_text=True) + str(list(r.headers)) or bad_values(r.get_json()):
+        problems.append("site text is in the answer")
+    if log.lines:
+        problems.append(f"the page's logger has {log.lines}")
+    if not any(CANARY in line for line in existing.lines):
+        problems.append("the control failed: site text is not on alerta.fast")
     Path(out).write_text(json.dumps({"problems": problems}))
 
 
@@ -534,6 +623,12 @@ def main(out):
     conf.close()
     secure = {"SECRET_KEY": GOOD_KEY, "AUTH_REQUIRED": "true", "ALERTA_SVR_CONF_FILE": conf.name,
               "HAWK_SECRET": "hawk-secret-0123"}
+    # The states part: canaries in the configuration. The destination takes no action.
+    states_conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    states_conf.write(f"FWD_DESTINATIONS = [('http://127.0.0.1:9/{CANARY}', {{'key': '{CANARY}'}}, ['none'])]\n")
+    states_conf.close()
+    states = {**secure, "ALERTA_SVR_CONF_FILE": states_conf.name,
+              "DATABASE_URL": os.environ["DATABASE_URL"] + f"?application_name={CANARY}"}
     plain = {"SECRET_KEY": GOOD_KEY}
     results = []
 
@@ -542,7 +637,7 @@ def main(out):
         results.append({"case": name, "problems": problems, "result": result})
 
     # off: this add-on and the base blob, both without `page`.
-    for flags in ("safe", "safe,hot,noecho,savedq"):
+    for flags in ("safe", "safe,hot,noecho,savedq", FULL.removesuffix(",page")):
         env = {**plain, "ALERTA_FAST": flags}
         c1, old, e1 = run("off", BASE, {**env, "PAGE_SEED": "1"})
         c2, new, e2 = run("off", ADDON, env)
@@ -572,7 +667,7 @@ def main(out):
 
     for name, mode, flags in (("matrix", "matrix", "safe,page"), ("counters", "counters", COUNT_FLAGS),
                               ("states", "states", FULL)):
-        code, result, err = run(mode, ADDON, {**secure, "ALERTA_FAST": flags})
+        code, result, err = run(mode, ADDON, {**(states if mode == "states" else secure), "ALERTA_FAST": flags})
         record(name, result, code, err, (result or {}).get("problems", []))
 
     failed = sum(1 for r in results if r["problems"])
@@ -582,6 +677,7 @@ def main(out):
         print(("FAILED " if r["problems"] else "ok     ") + r["case"] + (f": {r['problems']}" if r["problems"] else ""))
     print(f"page check: {len(results) - failed} of {len(results)} parts pass")
     os.unlink(conf.name)
+    os.unlink(states_conf.name)
     return 1 if failed else 0
 
 
