@@ -58,7 +58,7 @@ jobs:
             SECRET_KEY=bench-not-secret LOG_LEVEL=WARNING \
             "$BENCH_ALERTA_VENV/bin/python" -I "$GITHUB_WORKSPACE/scripts/bench/page_check.py" \
             "$out/page-check.json" 2>&1 | tee "$out/page-check.log"
-      - name: The same check on six changed copies of the add-on (each must fail)
+      - name: The same check on eleven changed copies of the add-on (each must fail)
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -68,13 +68,21 @@ jobs:
           # No check of the identity after Alerta's own; a stale identity is
           # kept; the default signing key is accepted; the mark of noecho is
           # never set; a replaced binding is not seen; a database fault is
-          # answered as a bad credential.
+          # answered as a bad credential; the customer lookup is not asked;
+          # the mark of the page's own connection is not cleared; keys are
+          # taken under customer views; a set variable is not seen; a site's
+          # entries in savedq_stats are read.
           for change in 's/return 200 if _page_authorize() is _PAGE_OK and _page_admin() else 403/return 200 if _page_authorize() is _PAGE_OK else 403/' \
                         's/            g.pop(name, None)  # an application context.*/            pass/' \
                         's/ or key in ("changeme", _settings.SECRET_KEY)//' \
                         's/stack\[-1\] = True/pass/' \
                         's/_page_there(owner, attr, there) for owner, attr, there/True for owner, attr, there/' \
-                        's/if isinstance(e, (_PgError, RuntimeError)):/if False:/'; do
+                        's/if isinstance(e, (_PgError, RuntimeError)):/if False:/' \
+                        's/return alerta.app.db.get_customers_by_match(login, matches=\[\]) == "\*"/return True/' \
+                        's/            g.pop("_alerta_fast_page", None)/            pass/' \
+                        's/            if _page_no_tenant_evidence():/            if False:/' \
+                        's/"FWD_DESTINATIONS" in os.environ or //' \
+                        's/values = {name: stats.get(name) for name in _SAVEDQ_COUNTS}/values = dict(stats)/'; do
             n=$((n + 1))
             copy="$RUNNER_TEMP/addon-page-changed-$n"
             mkdir -- "$copy"
@@ -100,13 +108,18 @@ jobs:
                         3: ("refuse: SECRET_KEY default", "the route is registered"),
                         4: ("counters", "tags written"),
                         5: ("states", "nolog after a replacement"),
-                        6: ("matrix", "database fault")}[n]
+                        6: ("matrix", "database fault"),
+                        7: ("tenant", "JWT t-acme@page.test, no claim"),
+                        8: ("counters", "held context, blank AuthProxy header, reuse"),
+                        9: ("tenant", "key of an admin user"),
+                        10: ("matrix", "the variable is"),
+                        11: ("states", "savedq_stats with a site")}[n]
           failed = {r["case"]: r for r in d["results"] if r["problems"]}
           ok = part in failed and failed[part]["result"] is not None and any(text in p for p in failed[part]["problems"])
           print("changed copy", n, "failed parts:", sorted(failed), "caught for its change" if ok else "NOT as expected")
           sys.exit(0 if ok else 1)' "$n" "$out/page-changed-$n.json"
           done
-          echo "all six changed copies were caught"
+          echo "all eleven changed copies were caught"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1 (Node24)
         if: always()
         with:

@@ -39,14 +39,19 @@ matrix   Authorization: no credential, unknown key, malformed and wrong
          The hint for a forwarder without a destination is there. A
          database fault during the check, and a fault while the page is
          made: 503, the fixed body, counted, nothing of the fault shown.
+tenant   CUSTOMER_VIEWS on. Keys (all refused, as Hawk), JWTs (no claim, [], bound, null and wrong
+         types), Hawk, Basic and AuthProxy, for logins that Alerta's lookup
+         gives all customers, one customer and none; a database fault in
+         that lookup; a lookup that gives a list.
 counters reuse (opened, kept, replaced, and the route's own authentication
          apart), noecho (tags and attributes, written and left out, with
          nested calls, an exception, and 8 threads while the route is
-         read), savedq, a fork.
+         read), savedq, a refusal in a held-open context, a fork.
 states   the state and reason of every patch, and a binding that was
-         replaced after the start; the recursive set of JSON keys is the
-         fixed list, and every value is a boolean, an integer, the worker's
-         id or a text of a fixed set. Canary texts in DATABASE_URL, in a
+         replaced after the start; the answer has exactly the nested shape
+         of the template, also with a site's entries in savedq_stats, and
+         every value is a boolean, an integer, the worker's id or a text
+         of a fixed set. Canary texts in DATABASE_URL, in a
          forwarder destination, in an alert and in a search are nowhere in
          the answer. The site's own text given to savedq_disable() is on
          the logger "alerta.fast" (as before this patch) and not on
@@ -73,12 +78,27 @@ PATH = "/management/fastpath"
 FULL = "safe,hot,noecho,savedq,alertlinks,fastdates,page"
 COUNT_FLAGS = "reuse,nolog,onecount,nosentry,noecho,savedq,page"
 
-# The whole of the answer, every level.
-KEYS = {"status", "schema", "scope", "worker", "uptime_seconds", "note", "patches", "counters", "configuration",
-        "database", "hints", "named", "state", "reason", "reuse", "reuse_own_auth", "noecho", "savedq", "page_own", "undecided", "failed", "opened",
-        "kept", "replaced", "tags_written", "tags_left_out", "attributes_written", "attributes_left_out",
-        "hit", "miss", "refused", "not_kept", "dropped", "off", "forwarder_listed", "forwarder_has_destination",
-        "pooler", "code", "text", "report", "hot", "nolog", "onecount", "nosentry", "alertlinks", "fastdates", "page"}
+PATCHES = ("reuse", "nolog", "onecount", "nosentry", "hot", "noecho", "savedq", "alertlinks", "fastdates", "page")
+COUNTERS = {"reuse": ("opened", "kept", "replaced"), "reuse_own_auth": ("opened", "kept", "replaced"),
+            "page_own": ("undecided", "failed"),
+            "noecho": ("tags_written", "tags_left_out", "attributes_written", "attributes_left_out"),
+            "savedq": ("hit", "miss", "refused", "not_kept", "dropped", "off")}
+
+
+def shape(value):
+    """The answer with each value replaced by the name of its type."""
+    if isinstance(value, dict):
+        return {k: shape(v) for k, v in value.items()}
+    return [shape(v) for v in value] if isinstance(value, list) else type(value).__name__
+
+
+def wanted_shape(groups, hints):
+    """The whole of the answer, every level, with the counters of `groups`."""
+    return {"status": "str", "schema": "int", "scope": "str", "worker": "str", "uptime_seconds": "int", "note": "str",
+            "patches": {p: {"named": "bool", "state": "str", "reason": "str"} for p in PATCHES},
+            "counters": {group: dict.fromkeys(COUNTERS[group], "int") for group in groups},
+            "configuration": {"forwarder_listed": "bool", "forwarder_destinations": "str", "pooler": "str"},
+            "database": "str", "hints": [{"code": "str", "text": "str", "report": "str"}] * hints}
 
 
 def child_main(mode, addon, out):
@@ -88,7 +108,7 @@ def child_main(mode, addon, out):
 
 # Every text that the answer may hold, written here and not read from the add-on.
 TEXTS = {
-    "ok", "one worker", "unknown", "not read by this version",
+    "ok", "one worker", "unknown", "not read by this version", "confirmed_empty", "not_empty",
     "on", "off", "refused", "replaced", "partial", "not_applicable",
     "not_named", "registered", "applied_at_start", "sentry_dsn_set", "imported_before", "disabled_by_code",
     "parser_replaced", "parser_changed_at_start", "other", "not_installed", "binding_changed", "some_targets_only",
@@ -179,17 +199,6 @@ class Log:
         handler.emit = lambda r: r.name == name and self.lines.append(
             r.getMessage() + (str(r.exc_info) if r.exc_info else ""))
         logging.getLogger(name).addHandler(handler)
-
-
-def walk_keys(value, out):
-    if isinstance(value, dict):
-        for k, v in value.items():
-            out.add(k)
-            walk_keys(v, out)
-    elif isinstance(value, list):
-        for v in value:
-            walk_keys(v, out)
-    return out
 
 
 # ---------------------------------------------------------------- refuse
@@ -294,6 +303,7 @@ def mode_matrix(out):
         ("key without a login", {"X-API-Key": nologin}, 403),
         ("admin:management key", {"X-API-Key": manage}, 200), ("admin key", {"X-API-Key": admin}, 200),
         ("admin JWT", {"Authorization": "Bearer " + token()}, 200),
+        ("admin JWT, explicit empty customers", {"Authorization": "Bearer " + token(customers=[])}, 200),
         ("Hawk", hawk(os.environ["HAWK_SECRET"]), 200),
         ("AuthProxy", {"X-Proxy-User": "proxyadmin", "X-Proxy-Roles": "admin"}, 200),
         ("AuthProxy, an ordinary user", {"X-Proxy-User": "proxyuser", "X-Proxy-Roles": "user"}, 403),
@@ -356,6 +366,34 @@ def mode_matrix(out):
     good = client.get(PATH, headers={"X-API-Key": admin}).get_json()
     if bad_values(good):
         problems.append(f"values outside the list: {bad_values(good)}")
+    if shape(good) != wanted_shape(("reuse", "reuse_own_auth", "page_own"), 1):
+        problems.append(f"shape {shape(good)}")
+
+    # The hint is for a confirmed empty list only.
+    def destinations(name, wanted):
+        body = client.get(PATH, headers={"X-API-Key": admin}).get_json()
+        got = (body["configuration"]["forwarder_destinations"], len(body["hints"]))
+        if got != (wanted, 1 if wanted == "confirmed_empty" else 0) or bad_values(body):
+            problems.append(f"forwarder, {name}: {got}")
+
+    destinations("no variable, empty list", "confirmed_empty")
+    for value in ("", "[]", CANARY, "a,b"):
+        os.environ["FWD_DESTINATIONS"] = value
+        destinations(f"the variable is {value!r}", "unknown")
+    del os.environ["FWD_DESTINATIONS"]
+    stock = app.config["FWD_DESTINATIONS"]
+    for value, wanted in ((None, "unknown"), ("", "unknown"), ({}, "unknown"), ((), "confirmed_empty"),
+                          ([("http://127.0.0.1:9/" + CANARY, {}, [])], "not_empty")):
+        app.config["FWD_DESTINATIONS"] = value
+        destinations(f"the configuration is {value!r}", wanted)
+    app.config["FWD_DESTINATIONS"] = stock
+    from alerta.app import plugins
+    plugins.rules = lambda alert, plugins_, config: (plugins_.values(), {"FWD_DESTINATIONS": []})
+    destinations("routing rules", "unknown")
+    plugins.rules = None
+    forwarder = plugins.plugins.pop("forwarder")
+    destinations("forwarder listed and not loaded", "unknown")
+    plugins.plugins["forwarder"] = forwarder
     # Faults. Their text has the canary; check() looks for it in the answer.
     import psycopg2
     counts = good["counters"]["page_own"]
@@ -396,6 +434,116 @@ def mode_matrix(out):
     if log.lines:  # nothing is logged during a request
         problems.append(f"log lines: {log.lines}")
     Path(out).write_text(json.dumps({"problems": problems, "cases": len(seen), "log": log.lines}))
+
+
+# ---------------------------------------------------------------- tenant
+
+def mode_tenant(out):
+    import time
+    import jwt
+    import psycopg2
+    import alerta_fast as af
+    from alerta.auth.utils import generate_password_hash
+    from alerta.models.customer import Customer
+    from alerta.models.key import ApiKey
+    from alerta.models.user import User
+    app, client, problems, calls = af.app, af.app.test_client(), [], []
+    real_body = af._page_body
+
+    def body():
+        calls.append(1)
+        return real_body()
+
+    af._page_body = body
+    if app.config["CUSTOMER_VIEWS"] is not True or "proxyadmin" not in app.config["ADMIN_USERS"]:
+        problems.append("customer views are not on")
+
+    def key(user, customer=None):
+        made = ApiKey(user=user, scopes=["admin"], text="page check", customer=customer)
+        made.create()
+        return {"X-API-Key": made.key}
+
+    def basic(login):
+        return {"Authorization": "Basic " + base64.b64encode(f"{login}:{CANARY}-pw".encode()).decode()}
+
+    def bearer(login, **claims):
+        return {"Authorization": "Bearer " + jwt.encode(
+            {"iss": "http://localhost/", "sub": "s", "aud": "http://localhost/", "exp": int(time.time()) + 600,
+             "preferred_username": login, "scope": "admin", **claims}, key=GOOD_KEY, algorithm="HS256")}
+
+    def hawk():
+        from mohawk import Sender
+        sender = Sender({"id": "hawk-id", "key": os.environ["HAWK_SECRET"], "algorithm": "sha256"},
+                        "http://localhost" + PATH, "GET", content="", content_type="text/plain")
+        return {"Authorization": sender.request_header, "Content-Type": "text/plain"}
+
+    def proxy(login):
+        return {"X-Proxy-User": login, "X-Proxy-Roles": "admin"}
+
+    every, bound, none = "t-all@page.test", "t-acme@page.test", "t-none@page.test"
+    with app.app_context():
+        for match, customer in ((every, "*"), (bound, "acme")):
+            Customer(match=match, customer=customer).create()
+        for login in (every, bound, none):
+            User(name=login, login=login, password=generate_password_hash(CANARY + "-pw"), email=login,
+                 roles=["admin"], text="page check").create()
+        cases = [
+            ("key of an admin user", key("proxyadmin"), 403), ("key, a user with '*'", key(every), 403),
+            ("key with no customer, a bound user", key(bound), 403),
+            ("key with no customer, a user with no entry", key(none), 403),
+            ("key with a customer, an admin user", key("proxyadmin", "acme"), 403),
+            ("unknown key", {"X-API-Key": CANARY}, 403), ("blank key header", {"X-API-Key": ""}, 403),
+            ("Authorization: Key", {"Authorization": "Key " + key("proxyadmin")["X-API-Key"]}, 403),
+            ("a key and a good token", {**key(bound), **bearer("proxyadmin")}, 403),
+            ("key with no customer, an empty customer text", key(none, ""), 403)]
+    for login, allowed in (("proxyadmin", True), (every, True), (bound, False), (none, False)):
+        wanted = 200 if allowed else 403
+        cases += [(f"JWT {login}, no claim", bearer(login), wanted),
+                  (f"JWT {login}, customers []", bearer(login, customers=[]), wanted),
+                  (f"JWT {login}, customers ['acme']", bearer(login, customers=["acme"]), 403),
+                  (f"JWT {login}, customer 'acme'", bearer(login, customer="acme"), 403),
+                  (f"JWT {login}, customer null", bearer(login, customer=None), 403),
+                  (f"JWT {login}, customers null", bearer(login, customers=None), 403),
+                  (f"JWT {login}, customers ''", bearer(login, customers=""), 403)]
+    cases += [("Hawk", hawk(), 403), ("Basic, '*'", basic(every), 200), ("Basic, bound", basic(bound), 403),
+              ("Basic, no entry", basic(none), 403), ("AuthProxy, admin user", proxy("proxyadmin"), 200),
+              ("AuthProxy, '*'", proxy(every), 200), ("AuthProxy, bound", proxy(bound), 403),
+              ("AuthProxy, no entry", proxy(none), 403)]
+
+    def check(name, headers, wanted):
+        before = len(calls)
+        r = client.get(PATH, headers=headers)
+        if r.status_code != wanted:
+            problems.append(f"{name}: {r.status_code}, wanted {wanted}")
+        if (len(calls) - before) != (1 if wanted == 200 else 0):
+            problems.append(f"{name}: the page function ran {len(calls) - before} times")
+        if wanted != 200 and r.get_json() != af._PAGE_ANSWERS[wanted]:
+            problems.append(f"{name}: body {r.get_data(as_text=True)[:80]}")
+        if r.headers.get("Cache-Control") != "private, no-store" or CANARY in r.get_data(as_text=True):
+            problems.append(f"{name}: header or canary")
+
+    for case in cases:
+        check(*case)
+    with app.app_context():
+        in_query = key("proxyadmin")["X-API-Key"]
+    if client.get(PATH, query_string={"api-key": in_query}).status_code != 403:
+        problems.append("a key in the query")
+    if client.get(PATH, query_string={"api-key": ""}, headers=basic(every)).status_code != 403:
+        problems.append("a blank key in the query")
+    if client.get(PATH).status_code != 401:
+        problems.append("no credential")
+    lookup, admin = af.Backend.get_customers_by_match, bearer("proxyadmin")
+
+    def broken(*a, **k):
+        raise psycopg2.OperationalError(CANARY)
+    af.Backend.get_customers_by_match = broken
+    check("database fault in the lookup", admin, 503)
+    # A list that holds '*' is not Alerta's answer for all customers.
+    af.Backend.get_customers_by_match = lambda self, login, matches: ["*"]
+    check("the lookup gives a list", admin, 403)
+    af.Backend.get_customers_by_match = lookup
+    check("after the faults", admin, 200)
+    Path(out).write_text(json.dumps({"problems": problems, "cases": len(cases)}))
 
 
 # -------------------------------------------------------------- counters
@@ -518,6 +666,31 @@ def mode_counters(out):
         client.get("/alerts", headers=head, query_string={"q": "severity:major"})
     after = page()["savedq"]
     expect("savedq", {k: after[k] - before[k] for k in after if after[k] != before[k]}, {"miss": 1, "hit": 1})
+    # A refusal in an application context that is held open: the next request
+    # there is an ordinary one. The counters are read outside that context.
+    for name, headers, wanted in (("blank AuthProxy header", {"X-Proxy-User": "", "X-Proxy-Roles": "admin"}, 403),
+                                  ("no credential", {}, 401)):
+        before = page()
+        with app.app_context():
+            expect(f"held context, {name}", client.get(PATH, headers=headers).status_code, wanted)
+            expect(f"held context, {name}, next", client.get("/alerts/count", headers=head).status_code, 200)
+        after = page()
+        for group, n in (("reuse", 1), ("reuse_own_auth", 1)):  # own: the second page() itself
+            expect(f"held context, {name}, {group}", sum(after[group].values()) - sum(before[group].values()), n)
+    # The mark is gone after every answer, also where the check used the database.
+    from flask import g
+    get_key = af.Backend.get_key
+
+    def broken(*a, **k):
+        raise RuntimeError("page check")
+
+    for name, headers, wanted, fault in (("200", head, 200, False), ("unknown key", {"X-API-Key": "no"}, 401, False),
+                                         ("fault", head, 503, True)):
+        with app.app_context():
+            af.Backend.get_key = broken if fault else get_key
+            expect(f"mark, {name}", client.get(PATH, headers=headers).status_code, wanted)
+            af.Backend.get_key = get_key
+            expect(f"mark, {name}, left in g", "_alerta_fast_page" in g, False)
     # A fork: a new id and zeroed counters in the child.
     parent = client.get(PATH, headers=head).get_json()
     r, w = os.pipe()
@@ -566,11 +739,24 @@ def mode_states(out):
         problems.append("a canary is in the answer")
     if bad_values(body):
         problems.append(f"values outside the list: {bad_values(body)}")
-    if body["configuration"] != {"forwarder_listed": True, "forwarder_has_destination": True, "pooler": "unknown"}:
+    if body["configuration"] != {"forwarder_listed": True, "forwarder_destinations": "not_empty", "pooler": "unknown"}:
         problems.append(f"configuration {body['configuration']}")
-    seen = walk_keys(body, set())
-    if seen != KEYS - {"code", "text", "report"}:  # no hint here: those three are in the matrix
-        problems.append(f"keys: extra {sorted(seen - KEYS)}, missing {sorted(KEYS - {'code', 'text', 'report'} - seen)}")
+    if shape(body) != wanted_shape(COUNTERS, 0):
+        problems.append(f"shape {shape(body)}")
+    # A site's own entries in savedq_stats, and a counter that is not a count.
+    kept = dict(af.savedq_stats)
+    af.savedq_stats.update(site_metric=7, site_object=object(), site_text=CANARY)
+    r = client.get(PATH, headers=head)
+    if r.status_code != 200 or shape(r.get_json()) != wanted_shape(COUNTERS, 0) or CANARY in r.get_data(as_text=True):
+        problems.append(f"savedq_stats with a site's entries: {r.status_code} {r.get_data(as_text=True)[:200]}")
+    for value in (CANARY, -1, True, 1.5, None, object()):
+        af.savedq_stats["hit"] = value
+        r = client.get(PATH, headers=head)
+        counts = r.get_json().get("counters", {}).get("savedq", {})
+        if r.status_code != 200 or set(counts) != set(COUNTERS["savedq"]) or counts["hit"] != "unknown":
+            problems.append(f"savedq_stats hit {value!r}: {r.status_code} {counts}")
+    af.savedq_stats.clear()
+    af.savedq_stats.update(kept)
     for name, state in body["patches"].items():
         # `page` is on, nosentry is on only when Alerta was not imported before.
         if state["named"] is not True or state["state"] != "on":
@@ -665,9 +851,10 @@ def main(out):
         code, result, err = run("refuse", ADDON, {**env, "ALERTA_FAST": "safe,noecho,page", "PAGE_WHY": why})
         record(f"refuse: {name}", result, code, err, (result or {}).get("problems", []))
 
-    for name, mode, flags in (("matrix", "matrix", "safe,page"), ("counters", "counters", COUNT_FLAGS),
-                              ("states", "states", FULL)):
-        code, result, err = run(mode, ADDON, {**(states if mode == "states" else secure), "ALERTA_FAST": flags})
+    for name, mode, flags, env in (("matrix", "matrix", "safe,page", secure),
+                                   ("tenant", "tenant", "safe,page", {**secure, "CUSTOMER_VIEWS": "true"}),
+                                   ("counters", "counters", COUNT_FLAGS, secure), ("states", "states", FULL, states)):
+        code, result, err = run(mode, ADDON, {**env, "ALERTA_FAST": flags})
         record(name, result, code, err, (result or {}).get("problems", []))
 
     failed = sum(1 for r in results if r["problems"])

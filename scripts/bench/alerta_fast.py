@@ -170,14 +170,25 @@ never on unless it is named.
   page      OPT-IN. An admin status route for this add-on:
             GET /management/fastpath, JSON. What it returns is a fixed list:
             the state of each patch in this worker, counts since this worker
-            started, whether the forwarder plugin is listed and whether it
-            has a destination, and hints. No query or search text, no part
+            started (or "unknown" where the number is not one), whether the
+            forwarder plugin is listed, whether its destinations are
+            confirmed empty, not empty or unknown, and hints. No query or search text, no part
             of DATABASE_URL, no key, no alert, no plugin name other than
             forwarder, no exception text.
             Who: a caller that Alerta itself authenticates (its own
             permission check) with admin:management, and with a login, and
-            not bound to a customer. Everyone else gets a fixed answer, 401
-            or 403, and no part of the page. The answers are `private,
+            not bound to a customer. With CUSTOMER_VIEWS on, an empty
+            customer list is not enough: it is also what a credential has
+            that says nothing about customers. API keys and Hawk cannot
+            show more and are refused. For a token, AuthProxy and Basic the
+            login must be one that Alerta's own customer lookup gives all
+            customers (ADMIN_USERS, or a customer entry '*' for that login);
+            '*' only through a group or a role is refused. Who may change
+            those entries is Alerta's administration, not this file's. An
+            AuthProxy user that is in an Alerta group can get 503: Alerta's
+            own lookup fails for it.
+            Everyone else gets a fixed answer, 401 or 403 (503 for a
+            database fault), and no part of the page. The answers are `private,
             no-store`. A CORS preflight is a matter of the deployment.
             Start: the route is not registered, and none of its counters is
             installed, when AUTH_REQUIRED is off, when SECRET_KEY is empty or
@@ -861,8 +872,10 @@ if "page" in FEATURES:
 
     import alerta.settings as _settings
     from alerta.auth.decorators import permission as _permission
+    from alerta.exceptions import NoCustomerMatch as _NoCustomerMatch
     from alerta.models.enums import Scope as _Scope
     from alerta.models.permission import Permission as _Permission
+    from alerta.plugins.forwarder import Forwarder as _Forwarder
     from flask import current_app as _current_app
     from jwt import PyJWTError as _PyJWTError
     from psycopg2 import Error as _PgError
@@ -884,8 +897,16 @@ if "page" in FEATURES:
         "savedq_disable() was called": "disabled_by_code",
         "the parser's grammar object or one of its functions was replaced": "parser_replaced",
         "QueryParser.parse or one of the parser's functions is not Alerta's at start-up": "parser_changed_at_start"}
+    _SAVEDQ_COUNTS = ("hit", "miss", "refused", "not_kept", "dropped", "off")
     _page_lock = threading.Lock()
     _page_worker = {}
+
+    def _page_savedq():
+        """The six counters of this file, each a count or None. The mapping
+        can be changed by a site; its other entries are not read."""
+        stats = savedq_stats if type(savedq_stats) is dict else {}
+        values = {name: stats.get(name) for name in _SAVEDQ_COUNTS}
+        return {name: value if type(value) is int and value >= 0 else None for name, value in values.items()}
 
     def _page_start():
         """This worker's identity and counters; again in a forked child, which
@@ -894,7 +915,7 @@ if "page" in FEATURES:
         _page_lock = threading.Lock()
         _page_worker.update(
             id=os.urandom(8).hex(), start=time.monotonic(),
-            savedq=dict(savedq_stats) if "savedq" in FEATURES else {},
+            savedq=_page_savedq() if "savedq" in FEATURES else {},
             counts={"reuse": {"opened": 0, "kept": 0, "replaced": 0},
                     "reuse_own_auth": {"opened": 0, "kept": 0, "replaced": 0},
                     "page_own": {"undecided": 0, "failed": 0},
@@ -945,6 +966,25 @@ if "page" in FEATURES:
     # no count, probe or cached answer can run inside it.
     _page_authorize = _permission(_Scope.admin_management)(lambda: _PAGE_OK)
 
+    def _page_no_tenant_evidence():
+        """With CUSTOMER_VIEWS on: is there anything in the request that
+        Alerta could take as an API key or as Hawk? More than Alerta takes,
+        so it does not depend on which credential Alerta takes first."""
+        sent = request.headers.get("Authorization", "")
+        return bool(_current_app.config.get("CUSTOMER_VIEWS")) and (
+            sent.lstrip().lower().startswith(("key", "hawk")) or "X-API-Key" in request.headers
+            or "api-key" in request.args)
+
+    def _page_all_customers(login):
+        """With CUSTOMER_VIEWS on: does Alerta's own lookup give this login
+        all customers?"""
+        if not _current_app.config.get("CUSTOMER_VIEWS"):
+            return True
+        try:
+            return alerta.app.db.get_customers_by_match(login, matches=[]) == "*"
+        except _NoCustomerMatch:
+            return False
+
     def _page_admin():
         """Did Alerta's check end with an identity of the whole installation?
         Some of its paths call the function without one (AUTH_REQUIRED off,
@@ -954,17 +994,20 @@ if "page" in FEATURES:
                 and type(customers) is list and not customers
                 and isinstance(scopes, (list, tuple)) and bool(scopes)
                 and all(isinstance(scope, str) for scope in scopes)
-                and _Permission.is_in_scope(_Scope.admin_management, list(scopes)))
+                and _Permission.is_in_scope(_Scope.admin_management, list(scopes))
+                and _page_all_customers(login))
 
     def _page_decide():
         for name in ("login", "user_id", "customers", "scopes"):
             g.pop(name, None)  # an application context that is held open keeps the last caller
-        g._alerta_fast_page = True  # the connection that this check uses is counted apart
-        proxy = _current_app.config.get("AUTH_PROXY_USER_HEADER")
-        if (_current_app.config.get("AUTH_PROXY") and isinstance(proxy, str) and proxy in request.headers
-                and not request.headers[proxy].strip()):
-            return 403  # Alerta takes a blank name as a user's, and users made by it have a blank email
         try:
+            g._alerta_fast_page = True  # the connection that this check uses is counted apart
+            proxy = _current_app.config.get("AUTH_PROXY_USER_HEADER")
+            if (_current_app.config.get("AUTH_PROXY") and isinstance(proxy, str) and proxy in request.headers
+                    and not request.headers[proxy].strip()):
+                return 403  # Alerta takes a blank name as a user's, and users made by it have a blank email
+            if _page_no_tenant_evidence():
+                return 403
             return 200 if _page_authorize() is _PAGE_OK and _page_admin() else 403
         except Exception as e:
             # Alerta's connect() ends a failed connection with RuntimeError. Any other
@@ -996,7 +1039,8 @@ if "page" in FEATURES:
                 elif name == "nosentry":
                     state, reason = _nosentry_state
                 elif name == "savedq" and not savedq_state["on"]:
-                    state, reason = "off", _SAVEDQ_REASONS.get(savedq_state["why_off"], "other")
+                    why = savedq_state["why_off"]
+                    state, reason = "off", _SAVEDQ_REASONS.get(why, "other") if type(why) is str else "other"
                 elif not bound:
                     state, reason = "refused", "not_installed"
                 elif not all(bound):
@@ -1011,22 +1055,30 @@ if "page" in FEATURES:
     def _page_forwarder():
         plugins = app.config.get("PLUGINS")
         listed = isinstance(plugins, (list, tuple)) and "forwarder" in plugins
-        # Alerta's plugin reads the environment first, then its configuration.
-        value = os.environ["FWD_DESTINATIONS"] if "FWD_DESTINATIONS" in os.environ else app.config.get("FWD_DESTINATIONS")
-        return listed, bool(value) and value != "[]"
+        # Alerta's plugin takes the environment first, as a text split at commas
+        # (also when it is empty: then the plugin fails), and routing rules can
+        # give it another configuration for each alert. Those are unknown here.
+        plugins = alerta.app.plugins
+        value = app.config.get("FWD_DESTINATIONS", [])
+        if ("FWD_DESTINATIONS" in os.environ or plugins.rules is not None or type(value) not in (list, tuple)
+                or type(plugins.plugins.get("forwarder")) is not _Forwarder):
+            return listed, "unknown"
+        return listed, "not_empty" if value else "confirmed_empty"
 
     def _page_body():
         with _page_lock:
             counts = {group: dict(values) for group, values in _page_worker["counts"].items()}
-        listed, destination = _page_forwarder()
+        listed, destinations = _page_forwarder()
         counters = {name: counts[name] for name in ("reuse", "reuse_own_auth", "noecho")
                     if name.split("_")[0] in FEATURES}
         counters["page_own"] = counts["page_own"]
         if "savedq" in FEATURES:
             base = _page_worker["savedq"]
-            counters["savedq"] = {k: v - base.get(k, 0) for k, v in dict(savedq_stats).items()}
+            counters["savedq"] = {
+                k: "unknown" if v is None or base[k] is None or v < base[k] else v - base[k]
+                for k, v in _page_savedq().items()}
         hints = []
-        if listed and not destination and "noecho" not in FEATURES:
+        if listed and destinations == "confirmed_empty" and "noecho" not in FEATURES:
             hints.append({"code": "forwarder_without_destination",
                           "text": "forwarder is listed and has no destination, and noecho is off: the tag and "
                                   "attribute writes of each receive change nothing. Measured for one fixed "
@@ -1035,7 +1087,7 @@ if "page" in FEATURES:
         return {"status": "ok", "schema": 1, "scope": "one worker", "worker": _page_worker["id"],
                 "uptime_seconds": int(time.monotonic() - _page_worker["start"]), "note": _PAGE_NOTE,
                 "patches": _page_states(), "counters": counters,
-                "configuration": {"forwarder_listed": listed, "forwarder_has_destination": destination,
+                "configuration": {"forwarder_listed": listed, "forwarder_destinations": destinations,
                                   "pooler": "unknown"},
                 "database": "not read by this version", "hints": hints}
 
