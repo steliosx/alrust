@@ -49,6 +49,9 @@ Recorded before any cell (prepare()):
             deployed statements (the write cells measure those through
             Alerta). First without FAST_INDEX, then with it. The probes
             run (the copy is not used again).
+  list      Stage A of the alert list (list_plan.py): two more copies of
+            the template, plan probes of the list's statements only, no
+            load and no arm. Its problems fail the run at the end.
 Order (order()): the four arms are two pairs, stock and `safe`, each a
 control and its index arm. pg_suite.pair_order() places them: the pairs
 move by one each repetition, and which member runs first changes with the
@@ -95,6 +98,7 @@ from pathlib import Path
 
 # `python3 -I` leaves the script's directory off the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import list_plan  # noqa: E402
 import pg_suite  # noqa: E402
 
 SEED_TEMPLATE = "bench_seed_pgtune"
@@ -102,6 +106,8 @@ SEED_TEMPLATE = "bench_seed_pgtune"
 # write each on every duplicate receive).
 COUNTED = ("alerts", "keys", "metrics")
 PLAN_DB = "bench_pgtune_plan"
+# Two copies for Stage A of the list (list_plan.py). Not named "idx": it makes its own indexes.
+LIST_KEYS = {"pgtune-list-b": "B", "pgtune-list-i": "I"}
 ROWS_ALLOWED = (1000, 100000)
 
 
@@ -125,7 +131,7 @@ def is_arm(arm):
 
 def template(key):
     """The template of one copy (a key of bench_compare's `dbs`)."""
-    return SEED_TEMPLATE if is_arm(key[0]) or key[0] == "pgtune-plan" else "bench_seed"
+    return SEED_TEMPLATE if is_arm(key[0]) or key[0] == "pgtune-plan" or key[0] in LIST_KEYS else "bench_seed"
 
 
 def bulk_sql(extra, seeded):
@@ -253,6 +259,7 @@ def prepare(bc, record, dbs):
     rec["plans"]["with_index"] = {k: plan(bc, PLAN_DB, s) for k, s in texts.items()}
     rec["cells"] = []
     rec["order"] = []
+    list_plan.prepare(bc, record)
 
 
 def before_write(bc):
@@ -411,7 +418,8 @@ def after_write(bc, record, arm, rep, conc, db, lsn_before):
 
 def summary(record):
     rec = record["pgtune"]
-    lines = ["", f"## pgtune step 1: the ID prefix index ({rec['rows']} alerts per copy)", ""]
+    lines = list_plan.summary(record) if "list" in rec else []
+    lines += ["", f"## pgtune step 1: the ID prefix index ({rec['rows']} alerts per copy)", ""]
     first = next(iter(rec.get("databases", {}).values()), {})
     lines.append(f"Collation {first.get('collate')!r}, ctype {first.get('ctype')!r}, provider "
                  f"{first.get('locale_provider')!r}, alerts.id collation {first.get('id_collation')!r}.")
@@ -447,10 +455,12 @@ def summary(record):
 
 
 def self_test():
+    list_plan.self_test()
     sql = bulk_sql(99000, 1000)
     assert "generate_series(1, 99000)" in sql and "% 1000" in sql and "ORDER BY h.ord" in sql
     assert is_arm("alerta-4x4-pgb-safe-idx-pgt") and not is_arm("alerta-4x4-pgb") and not is_arm("alrust")
     assert template(("alerta-4x4-pgb-pgt", "read")) == SEED_TEMPLATE
+    assert template(("pgtune-list-b",)) == SEED_TEMPLATE and template(("pgtune-list-i",)) == SEED_TEMPLATE
     assert template(("pgtune-plan",)) == SEED_TEMPLATE and template(("alerta-4x4-pgb", "read")) == "bench_seed"
     # The timed window: its own WAL over its own writes, apart from the lifecycle.
     assert lsn_int("1/A0") - lsn_int("0/FFFFFF00") == 0x1A0
