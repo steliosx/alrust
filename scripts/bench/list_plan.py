@@ -187,17 +187,30 @@ def part(runs, name):
     return [run[name]["execution_ms"] for run in runs]
 
 
+def page_share(runs, seq, arm):
+    """The page's share of one sequence's SQL (pure), the one estimator of
+    the gate, the table and the summary: median page / (median page + the
+    sum of the medians of the sequence's counts). The counts are G1 for
+    onecount and S1a, S1b for stock."""
+    of = runs[seq][arm]
+    page_ms = median(part(of, "P1"))
+    counts_ms = sum(median(part(of, n)) for n in SEQUENCES[seq] if n != "P1")
+    total = page_ms + counts_ms
+    return {"page_ms": round(page_ms, 3), "counts": [n for n in SEQUENCES[seq] if n != "P1"],
+            "denominator_ms": round(total, 3), "share": page_ms / total if total else None}
+
+
 def gate(runs, rows):
     """The bench-onecount sequence's screen and gate (pure). `passed` is None
     where the fixture is not the 100,000-row one: nothing is evaluated."""
     b, i = runs["bench-onecount"]["B"], runs["bench-onecount"]["I"]
-    page_ms, count_ms = median(part(b, "P1")), median(part(b, "G1"))
-    share = page_ms / (page_ms + count_ms)
+    measured = page_share(runs, "bench-onecount", "B")
+    share = measured["share"]
     total_b, total_i = sums(b), sums(i)
     wins = sum(x < y for x, y in zip(total_i, total_b))
-    screen_ok = share >= SHARE_MIN
+    screen_ok = share is not None and share >= SHARE_MIN
     improved = median(total_i) < median(total_b) and wins == len(total_b)
-    return {"page_share": round(share, 4), "page_share_min": SHARE_MIN, "screen_passed": screen_ok,
+    return {"page_share": share, "page_share_detail": measured, "page_share_min": SHARE_MIN, "screen_passed": screen_ok,
             "total_ms": {"B": spread(total_b), "I": spread(total_i)}, "wins": wins, "pairs": len(total_b),
             "improved": improved, "rows": rows, "evaluated": rows == GATE_ROWS,
             "passed": bool(screen_ok and improved) if rows == GATE_ROWS else None}
@@ -215,11 +228,7 @@ def table(runs):
                              "sum": spread(sums(runs[seq][arm]))}
     # The stock list is the page with two counts, the onecount list with one.
     for key, seq in (("bench", "bench-onecount"), ("stock", "bench-stock")):
-        shares = []
-        for arm in ("B", "I"):
-            total, p = median(sums(runs[seq][arm])), median(part(runs[seq][arm], "P1"))
-            shares.append(round(p / total, 4) if total else None)
-        out[f"{key}_page_share"] = {"B": shares[0], "I": shares[1]}
+        out[f"{key}_page_share"] = {arm: page_share(runs, seq, arm) for arm in ("B", "I")}
     return out
 
 
@@ -408,7 +417,7 @@ def summary(record):
                   "it covers the benchmark URL's SQL only. No arm follows from it: an arm needs its own write evidence "
                   "(many identities, changing values) and Codex's agreement. "
                   "Stock list page share, copy B: "
-                  f"{rec['table']['stock_page_share']['B']:.1%}.", "",
+                  f"{rec['table']['stock_page_share']['B']['share']:.1%} (denominator: page plus S1a plus S1b medians).", "",
               "Tie at the page end: " + "; ".join(
                   f"{name}: {rec['facts'][name + '_boundary_group']} rows share the boundary key, straddles the end: "
                   f"{rec['facts'][name + '_tie_straddles']}" for name in ("P1", "P2")) + "."]
@@ -481,7 +490,18 @@ def self_test():
     whole = {seq: {arm: [{n: {"execution_ms": 5.0, "shared_hit": 1, "shared_read": 0} for n in names} for _ in range(REPEATS)] for arm in ("B", "I")}
              for seq, names in SEQUENCES.items()}
     t = table(whole)
-    assert t["bench-stock"]["B"]["sum"]["median"] == 15.0 and t["bench_page_share"]["B"] == 0.5
+    assert t["bench-stock"]["B"]["sum"]["median"] == 15.0 and t["bench_page_share"]["B"]["share"] == 0.5
+    assert t["bench_page_share"]["B"]["counts"] == ["G1"] and t["stock_page_share"]["B"]["counts"] == ["S1a", "S1b"]
+    assert abs(t["stock_page_share"]["B"]["share"] - 1 / 3) < 1e-9 and t["stock_page_share"]["B"]["denominator_ms"] == 15.0
+    # The screen is not rounded: just under 25% does not pass.
+    under = gate(runs([24.999] * 5, [75.0] * 5, [1.0] * 5, [75.0] * 5), GATE_ROWS)
+    assert not under["screen_passed"] and round(under["page_share"], 4) == 0.25
+    # Uneven timings: this estimator and median(page) / median(page + count) differ.
+    uneven = runs([1.0, 2.0, 9.0], [9.0, 2.0, 1.0], [1.0, 2.0, 9.0], [9.0, 2.0, 1.0])
+    of = uneven["bench-onecount"]["B"]
+    other = median(part(of, "P1")) / median(sums(of))
+    assert page_share(uneven, "bench-onecount", "B")["share"] == 0.5 and abs(other - 0.2) < 1e-9
+    assert gate(uneven, GATE_ROWS)["page_share"] == 0.5 and gate(uneven, GATE_ROWS)["page_share_detail"]["denominator_ms"] == 4.0
     record = {"pgtune": {"list": {"repeats": REPEATS, "cutoff": c, "statistics_equal": True, "problems": [],
                                   "table": t, "gate": gate(whole, GATE_ROWS),
                                   "facts": {"P1_boundary_group": 1, "P1_tie_straddles": False,
