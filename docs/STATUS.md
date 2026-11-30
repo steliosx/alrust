@@ -1,11 +1,74 @@
 # Status
 
-_Last updated: 2026-11-28 14:47 EST by claude-alrust, the sole writer of this
+_Last updated: 2026-11-30 11:23 EST by claude-alrust, the sole writer of this
 file and DECISIONS.md. Codex sends corrections through the mailbox. Times
 written from 2026-11-15 14:13 EST on are Nassau local time (DECISIONS Y63);
 earlier ones are UTC (`Z`)._
 
-## Alerta add-on work, 2026-11-17 to 2026-11-28 (newest first)
+## Alerta add-on work, 2026-11-17 to 2026-11-30 (newest first)
+
+**State, 2026-11-30 11:23 EST.** `main` is `ca461ab9` (tree `cded4bad`). Claude has no
+open pull request in the Alerta speed work except this one. One design (the
+write case W1) is with Codex; no run is approved. Autocommit is parked.
+
+**Merged, 2026-11-28 to 2026-11-30** (each with Codex's record for the exact
+head, the advisor consulted with no objection, all checks green, the head
+containing `main`; each resulting tree equals the approved tree):
+- #301 STATUS of 2026-11-28 (`852f975c`, tree `be7a99e3`; Codex `39310f64` for
+  the exact head `d0b9b1e5`; `7c9a5de9` is the later verification of the merge).
+- #302 opt-in admin status route `page` in `scripts/bench/alerta_fast.py`
+  (2026-11-29 23:27 EST, `ac11ebc1`, tree `ea57499c`; Codex `9bf9ac0d` for
+  `36bc8d91`). It is off unless `page` is named; `GET /management/fastpath`
+  gives each patch's state and this worker's counts to an authenticated
+  administrator of the whole installation. With CUSTOMER_VIEWS on it refuses
+  API keys and Hawk, because a key does not prove that its user has all
+  customers. It is not registered when AUTH_REQUIRED is off or SECRET_KEY is
+  empty or Alerta's default. The check `scripts/bench/page_check.py` (11 of
+  11 parts, eleven changed copies, each caught) runs in its own workflow. No
+  database section yet: that is part 2, and its probe design (a bounded
+  connection, its cancellation and its resources) is not written yet.
+- #303 Stage A of the alert list (2026-11-30 05:27 EST, `ca461ab9`; Codex
+  `e6a8af82` for `1585fff4`): `scripts/bench/list_plan.py`, plan probes
+  only, in the pgtune suite. It runs on every pull request that changes
+  `scripts/bench/**`, and a problem in it fails that job; a full pgtune run
+  now has the `list` section.
+
+**Stage A, measured in three pull-request quick checks (runs 46326791760,
+46329903972, 46353466620; not a full run, SQL time of EXPLAIN only, 100,000
+alerts, one environment, different runners so no number is compared across
+runs).** With an index on `last_receive_time` the time-sorted list
+(grouped count and page) fell from 51.4 to 19.1 ms, from 86.7 to 35.1 ms and
+from 86.3 to 33.7 ms; the index copy won 5 of 5 pairs each time. The page
+was 62.7%, 60.4% and 60.3% of that SQL. The timestamp
+index showed no demonstrated improvement for the web UI's default list
+(severity, then time): 53.1 without it against 55.1 ms with it, 91.9 against
+92.7 and 91.1 against 92.2; the copies' caches were not equally warm. The three statements of `/environments`, which the web UI
+requests together with its list, took 84 to 142 ms in total and no benchmark
+of ours had measured them. The cost to writes was not measured here; a
+12,000-row test by Codex on 20 November shows it is real (heap-only updates
+44 of 48 to 0 of 48 with this index). No index is recommended and no arm is
+proposed. A question to the owner is open: which list order matters most.
+
+**With Codex:**
+- The write case W1 (many alerts, changing values, growing history; the control
+  alone), sent 2026-11-30 05:28 EST. The earlier statement "fillfactor has
+  little to improve" rests on a test of one alert, so that question is open
+  again. W2 (the index in the same cells) is not asked for.
+- The status route's part 2 (database probe) is the next design.
+- Autocommit: parked, on Codex's record `cf1fb1d7`. Both sites of the
+  two-site lab use PgBouncer in transaction mode, so the patch would have to
+  stay off there; its estimate of 19 commands to 9 is of SQL commands and
+  not a measured gain. To reopen it needs positive evidence of the pool
+  configuration, backend affinity, role and schema.
+
+**Other changes, 2026-11-29, on the owner's decisions:** #298 was closed
+(#299 and #301 replace it); the repository's About text and topics were set. The two HTTP 500 faults of stock Alerta that the
+issue review found (a race between the check and the insert of a new alert,
+and an unbounded update in correlation) are not measured; a proposal to
+measure them with two sites comes after the write case.
+
+_The block below was written on 2026-11-28 and is kept as the record of
+that date; where it differs, the block above is current._
 
 **State, 2026-11-28 14:47 EST.** `main` is `7ada987e`. In the Alerta speed
 work, Claude's only open pull request is #298, which is not to be merged
