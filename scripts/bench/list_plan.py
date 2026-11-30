@@ -40,8 +40,11 @@ run before them, on both, and discarded.
 Screen and gate, on the bench-onecount sequence (the UI and stock tables
 have no gate): the page's share of page plus grouped count, medians, on
 copy B, is at least 25%; then the median of the sum is lower on copy I and
-every one of the five pairs is a win for I. Otherwise no arm is proposed.
-Five pairs and one runner are a screen, not a result. An EXPLAIN Execution
+every one of the five pairs is a win for I. The gate is evaluated only at
+100,000 alerts, and it covers the SQL of the benchmark URL: it does not
+propose an arm. An arm needs its own write evidence (many identities,
+changing values) and Codex's agreement. Five pairs and one runner are a
+screen, not a result. An EXPLAIN Execution
 Time is the server's own, without the client and without the network.
 
 Correctness, untimed, on both copies: the row count, the cutoff later than
@@ -69,6 +72,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 REPEATS = 5
+GATE_ROWS = 100000
 WARM = 1
 SHARE_MIN = 0.25
 LIST_DBS = {"B": "bench_pgtune_list_b", "I": "bench_pgtune_list_i"}  # B: FAST_INDEX; I: and the index under test
@@ -183,8 +187,9 @@ def part(runs, name):
     return [run[name]["execution_ms"] for run in runs]
 
 
-def gate(runs):
-    """The bench-onecount sequence's screen and gate (pure)."""
+def gate(runs, rows):
+    """The bench-onecount sequence's screen and gate (pure). `passed` is None
+    where the fixture is not the 100,000-row one: nothing is evaluated."""
     b, i = runs["bench-onecount"]["B"], runs["bench-onecount"]["I"]
     page_ms, count_ms = median(part(b, "P1")), median(part(b, "G1"))
     share = page_ms / (page_ms + count_ms)
@@ -194,7 +199,8 @@ def gate(runs):
     improved = median(total_i) < median(total_b) and wins == len(total_b)
     return {"page_share": round(share, 4), "page_share_min": SHARE_MIN, "screen_passed": screen_ok,
             "total_ms": {"B": spread(total_b), "I": spread(total_i)}, "wins": wins, "pairs": len(total_b),
-            "improved": improved, "propose_stage_b": bool(screen_ok and improved)}
+            "improved": improved, "rows": rows, "evaluated": rows == GATE_ROWS,
+            "passed": bool(screen_ok and improved) if rows == GATE_ROWS else None}
 
 
 def table(runs):
@@ -203,7 +209,9 @@ def table(runs):
     for seq, names in SEQUENCES.items():
         out[seq] = {}
         for arm in ("B", "I"):
-            out[seq][arm] = {**{n: spread(part(runs[seq][arm], n)) for n in names},
+            out[seq][arm] = {**{n: {**spread(part(runs[seq][arm], n)), "shared_hit": spread(
+                                        [r[n]["shared_hit"] for r in runs[seq][arm]]), "shared_read": spread(
+                                        [r[n]["shared_read"] for r in runs[seq][arm]])} for n in names},
                              "sum": spread(sums(runs[seq][arm]))}
     # The stock list is the page with two counts, the onecount list with one.
     for key, seq in (("bench", "bench-onecount"), ("stock", "bench-stock")):
@@ -366,10 +374,11 @@ def fill(bc, record, rec):
     probes = run_probes(bc, texts)
     rec["order"], rec["runs"] = probes["order"], probes["runs"]
     rec["index_sizes"] = {arm: index_sizes(bc, db) for arm, db in LIST_DBS.items()}
-    rec["table"], rec["gate"] = table(probes["runs"]), gate(probes["runs"])
-    # Only a valid record may lead to a proposal.
+    rec["table"] = table(probes["runs"])
+    rec["gate"] = gate(probes["runs"], record["pgtune"]["rows"])
+    # Only a valid record may pass.
     if problems:
-        rec["gate"]["propose_stage_b"] = False
+        rec["gate"]["passed"] = False
 
 
 def summary(record):
@@ -377,7 +386,7 @@ def summary(record):
     if "gate" not in rec:
         return ["", "## Stage A of the alert list: no result", "", f"Problems: {'; '.join(rec['problems'])}"]
     lines = ["", "## Stage A of the alert list: plan probes only", "",
-             f"Transcribed statements, two throwaway copies, {rec['repeats']} repeats after one discarded, "
+             f"{rec['gate']['rows']} alerts. Transcribed statements, two throwaway copies, {rec['repeats']} repeats after one discarded, "
              f"EXPLAIN Execution Time (server-side ms). Cutoff {rec['cutoff']}. One environment in the fixture. "
              "Not a request time, not a capacity claim. Codex's 12,000-row result of 20 Nov (heap-only updates 44 of "
              "48 to 0 of 48 with this index) is other evidence, on another fixture.", "",
@@ -395,7 +404,9 @@ def summary(record):
     lines += ["", f"Page share of the onecount list on copy B: {g['page_share']:.1%} (screen: at least "
                   f"{g['page_share_min']:.0%}; passed: {g['screen_passed']}). Pairs won by the index copy: {g['wins']} "
                   f"of {g['pairs']}; median sum lower: {g['total_ms']['I']['median'] < g['total_ms']['B']['median']}. "
-                  f"Gate: {'a Stage B arm may be proposed' if g['propose_stage_b'] else 'no arm is proposed'}. "
+                  f"Gate: {'passed' if g['passed'] else 'not evaluated (other row count)' if g['passed'] is None else 'not passed'}; "
+                  "it covers the benchmark URL's SQL only. No arm follows from it: an arm needs its own write evidence "
+                  "(many identities, changing values) and Codex's agreement. "
                   "Stock list page share, copy B: "
                   f"{rec['table']['stock_page_share']['B']:.1%}.", "",
               "Tie at the page end: " + "; ".join(
@@ -429,17 +440,17 @@ def self_test():
     # The gate: share, medians and every pair.
     def runs(pages_b, counts_b, pages_i, counts_i):
         def one(ps, cs):
-            return [{"G1": {"execution_ms": c_}, "P1": {"execution_ms": p}} for p, c_ in zip(ps, cs)]
+            return [{"G1": {"execution_ms": c_, "shared_hit": 1, "shared_read": 0}, "P1": {"execution_ms": p, "shared_hit": 1, "shared_read": 0}} for p, c_ in zip(ps, cs)]
         return {"bench-onecount": {"B": one(pages_b, counts_b), "I": one(pages_i, counts_i)}}
     five = [10.0] * 5
-    g = gate(runs([30.0] * 5, five, [20.0] * 5, five))
-    assert g["page_share"] == 0.75 and g["screen_passed"] and g["wins"] == 5 and g["propose_stage_b"]
-    g = gate(runs([30.0] * 5, five, [20.0, 20.0, 20.0, 20.0, 30.5], five))
-    assert g["wins"] == 4 and not g["propose_stage_b"]  # one pair is not a win
-    g = gate(runs([3.0] * 5, five, [1.0] * 5, five))
-    assert abs(g["page_share"] - 3 / 13) < 1e-3 and not g["screen_passed"] and not g["propose_stage_b"]
-    g = gate(runs([30.0] * 5, five, [30.0] * 5, five))
-    assert g["wins"] == 0 and not g["improved"] and not g["propose_stage_b"]
+    g = gate(runs([30.0] * 5, five, [20.0] * 5, five), GATE_ROWS)
+    assert g["page_share"] == 0.75 and g["screen_passed"] and g["wins"] == 5 and g["passed"]
+    g = gate(runs([30.0] * 5, five, [20.0, 20.0, 20.0, 20.0, 30.5], five), GATE_ROWS)
+    assert g["wins"] == 4 and not g["passed"]  # one pair is not a win
+    g = gate(runs([3.0] * 5, five, [1.0] * 5, five), GATE_ROWS)
+    assert abs(g["page_share"] - 3 / 13) < 1e-3 and not g["screen_passed"] and not g["passed"]
+    g = gate(runs([30.0] * 5, five, [30.0] * 5, five), GATE_ROWS)
+    assert g["wins"] == 0 and not g["improved"] and not g["passed"]
     assert median([3, 1, 2]) == 2 and median([4, 1, 2, 3]) == 2.5 and spread([2.0, 1.0])["median"] == 1.5
 
     # Pages: rows equal above the boundary; ties at the boundary may differ.
@@ -467,16 +478,20 @@ def self_test():
     # A whole record, through the table and the summary.
     class BC:
         FAST_INDEX = "x"
-    whole = {seq: {arm: [{n: {"execution_ms": 5.0} for n in names} for _ in range(REPEATS)] for arm in ("B", "I")}
+    whole = {seq: {arm: [{n: {"execution_ms": 5.0, "shared_hit": 1, "shared_read": 0} for n in names} for _ in range(REPEATS)] for arm in ("B", "I")}
              for seq, names in SEQUENCES.items()}
     t = table(whole)
     assert t["bench-stock"]["B"]["sum"]["median"] == 15.0 and t["bench_page_share"]["B"] == 0.5
     record = {"pgtune": {"list": {"repeats": REPEATS, "cutoff": c, "statistics_equal": True, "problems": [],
-                                  "table": t, "gate": gate(whole),
+                                  "table": t, "gate": gate(whole, GATE_ROWS),
                                   "facts": {"P1_boundary_group": 1, "P1_tie_straddles": False,
                                             "P2_boundary_group": 2, "P2_tie_straddles": True}}}}
     text = "\n".join(summary(record))
-    assert "no arm is proposed" in text and "not a capacity claim" in text
+    assert "No arm follows from it" in text and "not a capacity claim" in text and "Gate: not passed" in text
+    small = gate(whole, 1000)
+    assert small["passed"] is None and not small["evaluated"] and small["rows"] == 1000
+    record["pgtune"]["list"]["gate"] = small
+    assert "not evaluated (other row count)" in "\n".join(summary(record))
     print("list_plan self-test: passed")
 
 
