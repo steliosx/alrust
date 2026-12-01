@@ -3,7 +3,8 @@
 NOT EXECUTED. No line of this file has run against a server. write_suite.py
 has the order of work and its self-test; the plan is
 docs/performance/write-case-pilot-plan.md. The only parts with a test here
-are the pure helpers and the SQL texts' shape (--self-test, no server).
+are the pure helpers, the SQL texts' shape, and the steps of a database's
+life on a stub that knows their texts (--self-test, no server).
 
 PostgreSQL names and behaviour were read in REL_18_STABLE, not tried:
   pg_stat_all_tables has no reset time of its own in 18; a reset of one
@@ -11,7 +12,7 @@ PostgreSQL names and behaviour were read in REL_18_STABLE, not tried:
     and counters that fall are refused by reconcile();
   pg_get_wal_block_info(start, end, show_data) of pg_walinspect 1.1 cuts an
     end beyond the flushed position without an error, so the flushed position
-    is compared here;
+    is compared in a statement before it (write_db.read_fpi());
   autovacuum also visits a database that refuses connections
     (autovacuum.c), so a template is vacuumed and analyzed before it is
     closed; CREATE and DROP DATABASE end an autovacuum worker themselves
@@ -41,6 +42,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import write_checks as wc  # noqa: E402
 import write_client  # noqa: E402
+import write_db  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 EXTENSIONS = ("pageinspect", "pg_freespacemap", "pg_walinspect")
@@ -67,13 +69,9 @@ def ordered(ids):
     return f"unnest({array(ids)}) WITH ORDINALITY AS u(id, ord)"
 
 
-# What target_rows() and rows() give for one alert.
-ROW_FIELDS = ("id", "duplicate_count", "value", "status", "event", "severity", "last_receive_id", "history")
-TARGET_FIELDS = (*ROW_FIELDS, "resource", "environment", "service", "text", "timeout")
-
-
 def rows_sql(ids, fields):
-    pairs = ", ".join(f"'{f}', " + ("to_json(a.history)" if f == "history" else f'a."{f}"') for f in fields)
+    own = {"history": "to_json(a.history)", "row_md5": "md5(a::text)"}
+    pairs = ", ".join(f"'{f}', " + own.get(f, f'a."{f}"') for f in fields)
     return (f"SELECT json_agg(json_build_object({pairs}) ORDER BY u.ord) FROM {ordered(ids)} "
             "LEFT JOIN alerts a ON a.id = u.id")
 
@@ -114,6 +112,10 @@ def untouched_sql(ids):
 COUNTERS_SQL = """
 SELECT json_build_object('at', clock_timestamp()::text, 'ins', t.n_tup_ins, 'upd', t.n_tup_upd, 'del', t.n_tup_del,
     'hot', t.n_tup_hot_upd, 'dead_estimate', t.n_dead_tup, 'mod_since_analyze', t.n_mod_since_analyze,
+    'analyze_above', current_setting('autovacuum_analyze_threshold')::float8
+                     + current_setting('autovacuum_analyze_scale_factor')::float8 * c.reltuples,
+    'vacuum_above', current_setting('autovacuum_vacuum_threshold')::float8
+                    + current_setting('autovacuum_vacuum_scale_factor')::float8 * c.reltuples,
     'autovacuum', t.autovacuum_count, 'autoanalyze', t.autoanalyze_count,
     'toast_autovacuum', x.autovacuum_count, 'toast_ins', x.n_tup_ins, 'toast_del', x.n_tup_del,
     'db_reset', (SELECT d.stats_reset::text FROM pg_stat_database d WHERE d.datname = current_database()),
@@ -142,6 +144,8 @@ FROM pg_class c WHERE c.oid = 'alerts'::regclass"""
 
 EXTERNAL_TAIL = """
  json_build_object('rows', count(*),
+    'depth', json_build_object('min', min(COALESCE(cardinality(a.history), 0)),
+                               'max', max(COALESCE(cardinality(a.history), 0))),
     'external', count(*) FILTER (WHERE pg_column_toast_chunk_id(a.history) IS NOT NULL),
     'size', json_build_object('min', min(pg_column_size(a.history)), 'max', max(pg_column_size(a.history)),
                               'sum', sum(pg_column_size(a.history)))) FROM alerts a"""
@@ -151,14 +155,18 @@ def external_sql(ids):
     return f"SELECT{EXTERNAL_TAIL} WHERE a.id = ANY({array(ids)})"
 
 
+def flushed_sql(end):
+    """Is everything up to `end` on disk? A statement of its own: read_fpi()."""
+    lsn_bytes(end)  # nothing but a position reaches the text
+    return f"SELECT to_json(pg_current_wal_flush_lsn() >= {literal(end)}::pg_lsn)"
+
+
 def fpi_sql(start, end):
     """Full-page images of this database in the WAL between two insert
-    positions. `flushed`: the end is on disk, so that the reading is whole."""
-    for lsn in (start, end):
-        high, low = lsn.split("/")
-        int(high, 16), int(low, 16)
-    return ("SELECT json_build_object('flushed', pg_current_wal_flush_lsn() >= " + literal(end) + "::pg_lsn, "
-            "'images', count(*) FILTER (WHERE b.block_fpi_length > 0), "
+    positions. Only read_fpi() sends it, after flushed_sql() said yes."""
+    if lsn_bytes(start) > lsn_bytes(end):
+        raise ValueError(f"{start} is after {end}")
+    return ("SELECT json_build_object('images', count(*) FILTER (WHERE b.block_fpi_length > 0), "
             "'bytes', COALESCE(sum(b.block_fpi_length), 0), "
             "'alerts_heap_images', count(*) FILTER (WHERE b.block_fpi_length > 0 "
             "AND b.relfilenode = pg_relation_filenode('alerts')), "
@@ -268,12 +276,14 @@ def checkout():
                 ":!*/__pycache__/*"))
 
 
-class LiveOps:
-    """What write_suite.py calls. One instance, one stage."""
+class LiveOps(write_db.Databases):
+    """What write_suite.py calls. One instance, one stage, one fresh cluster.
+    create() to sweep() of a database are write_db's; here are their steps."""
 
     def __init__(self, out, profile, rows):
+        super().__init__()
         self.out, self.profile, self.writers, self.proc, self.base = out, profile, [], None, None
-        self.server_log, self.pgb, self.held, self.peaks = None, None, set(), {}
+        self.server_log, self.pgb, self.peaks = None, None, {}
         os.environ["PGTUNE_ROWS"] = str(rows)
         if sys.argv[1] != str(out):
             raise RuntimeError("bench_compare takes its output directory from the first argument")
@@ -285,9 +295,16 @@ class LiveOps:
             raise RuntimeError(f"{bench_compare.VCPUS} vCPUs; the control arm of the plan is for 4")
         self.arm = f"alerta-{bench_compare.VCPUS}x4-pgb-safe-idx-pgt"
         self.record = {}
-        bench_compare.seed(self.record)
-        pgtune_suite.seed(bench_compare, self.record)
-        self.pgb = bench_compare.start_pgbouncer()
+        self.seed()
+
+    def seed(self):
+        """The two seed databases; they stay. Before the first one is made,
+        any benchmark database in the cluster is a refusal."""
+        write_db.refuse_used_cluster(
+            self.bc.psql("postgres", "SELECT datname FROM pg_database WHERE datname LIKE 'bench%'").split())
+        self.bc.seed(self.record)
+        self.pgt.seed(self.bc, self.record)
+        self.pgb = self.bc.start_pgbouncer()
 
     # ---- small ones
     monotonic = staticmethod(time.monotonic)
@@ -319,8 +336,15 @@ class LiveOps:
                 "runner": f"{os.environ.get('RUNNER_OS', '?')} {os.environ.get('ImageVersion', '?')}"}
 
     # ---- templates
-    def exists(self, db):
-        return self.bc.psql("postgres", f"SELECT count(*) FROM pg_database WHERE datname = '{db}'") == "1"
+    def db(self, name):
+        return DB[name]
+
+    def find(self, name):
+        """The OID of the database that has the name now, or None."""
+        oid = self.bc.psql("postgres", f"SELECT oid FROM pg_database WHERE datname = '{DB[name]}'")
+        return int(oid) if oid else None
+
+    pause = staticmethod(lambda: time.sleep(0.1))
 
     def empty(self, db):
         """No backend on the database, seen from the maintenance database. An
@@ -333,13 +357,21 @@ class LiveOps:
             time.sleep(0.1)
         return False
 
-    def create(self, name, template_db):
-        db = DB[name]
-        if self.exists(db):
-            raise RuntimeError(f"{db} exists already")
-        if not self.empty(template_db):
-            raise RuntimeError(f"a backend is on the template {template_db}")
-        self.bc.psql("postgres", f"CREATE DATABASE {db} TEMPLATE {template_db}")
+    @staticmethod
+    def create_text(name, source, oid):
+        return f"CREATE DATABASE {DB[name]} TEMPLATE {source} OID {oid}"
+
+    def issue_create(self, name, source, oid):
+        self.bc.psql("postgres", self.create_text(name, source, oid))
+
+    def creating(self, name, oid, end):
+        """Is this very CREATE (its OID is in its text) still running? `end`:
+        its backend is told to end. No other session's statement has the text."""
+        tail = f" OID {oid}"
+        which = ("FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' "
+                 f"AND query LIKE 'CREATE DATABASE %' AND right(query, {len(tail)}) = {literal(tail)}")
+        what = "count(pg_terminate_backend(pid))" if end else "count(*)"
+        return self.bc.psql("postgres", f"SELECT {what} {which}") != "0"
 
     def make_base(self, name):
         there = "SELECT count(*) FROM pg_available_extensions WHERE name = "
@@ -374,14 +406,15 @@ class LiveOps:
         """A writable copy of a frozen template. Only now, when the name has
         its new database, is the pool's hold on it released."""
         self.create(name, DB[template["name"]])
+        self.arm_index(name)
+        self.release(name)
+        self.disk(f"copy {name}")
+
+    def arm_index(self, name):
         index = self.bc.psql(DB[name], "SELECT count(*) FROM pg_indexes WHERE tablename = 'alerts' "
                                        "AND indexname = 'alerts_id_pattern'")
         if index != "1":
             raise RuntimeError(f"{DB[name]} does not have the arm's index")
-        if name in self.held:
-            self.admin(f"RESUME {DB[name]}")
-            self.held.discard(name)
-        self.disk(f"copy {name}")
 
     # ---- the server and the writers
     def start_server(self, name, tag):
@@ -489,10 +522,10 @@ class LiveOps:
         self.bc.psql("postgres", "CHECKPOINT")
 
     def target_rows(self, name, ids):
-        return self.sql(DB[name], rows_sql(ids, TARGET_FIELDS))
+        return self.sql(DB[name], rows_sql(ids, wc.TARGET_FIELDS))
 
     def rows(self, name, ids):
-        return self.sql(DB[name], rows_sql(ids, ROW_FIELDS))
+        return self.sql(DB[name], rows_sql(ids, wc.ROW_FIELDS))
 
     def pages(self, name, ids):
         return self.sql(DB[name], pages_sql(ids))
@@ -549,18 +582,14 @@ class LiveOps:
     def uncertified(self):
         return self.sql(DB["cell"], UNCERTIFIED_SQL)
 
-    def fpi(self, start, end):
-        """Withheld (a reason and no count) when the WAL cannot be read."""
-        try:
-            return self.sql(DB["cell"], fpi_sql(start, end))
-        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
-            return {"flushed": False, "withheld": str(e)[:300]}
+    def flushed(self, end):
+        return self.sql(DB["cell"], flushed_sql(end))
+
+    def scan(self, start, end):
+        return self.sql(DB["cell"], fpi_sql(start, end))
 
     def external(self, targets, name):
-        out = self.sql(DB[name], external_sql([t["id"] for t in targets]))
-        if out["rows"] != len(targets):
-            raise RuntimeError(f"{out['rows']} of {len(targets)} targets in {name}")
-        return out["external"] / out["rows"], out["size"]
+        return self.sql(DB[name], external_sql([t["id"] for t in targets]))
 
     def full_row(self, name, ident):
         return self.sql(DB[name], f"SELECT to_json(a) FROM alerts a WHERE a.id = {literal(ident)}")
@@ -601,40 +630,21 @@ class LiveOps:
                 "body_ids": [body["id"], body["alert"]["lastReceiveId"]]}
 
     # ---- the end of a copy
-    def hold(self, name):
+    def kill_pool(self, name):
         """KILL for this database alone: its server connections close, and a
         client that comes waits. It stays held until make_copy(). With no
         pgbouncer there is nothing to hold; that is a problem, and the copy
         can still be dropped."""
         if self.pgb is None or self.pgb.poll() is not None:
-            self.held.add(name)
             return "pgbouncer is not running"
         self.admin(f"KILL {DB[name]}")
-        self.held.add(name)
         return None
 
-    def wait_empty(self, name):
-        """No backend on the database, and no CREATE of it under way: one
-        whose psql was killed at the limit would make it again after the drop."""
-        creating = ("FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' "
-                    f"AND query LIKE 'CREATE DATABASE {DB[name]} %'")
-        self.bc.psql("postgres", f"SELECT count(pg_terminate_backend(pid)) {creating}")
-        for _ in range(100):
-            if self.bc.psql("postgres", f"SELECT count(*) {creating}") == "0":
-                break
-            time.sleep(0.1)
-        else:
-            return f"{DB[name]} is still being created"
-        return None if self.empty(DB[name]) else f"a backend is still on {DB[name]}"
+    def resume_pool(self, name):
+        self.admin(f"RESUME {DB[name]}")
 
-    def drop(self, name):
-        if name not in self.held:
-            return f"{DB[name]} is not held, so it is not dropped"
+    def drop_now(self, name):
         self.bc.psql("postgres", f"DROP DATABASE IF EXISTS {DB[name]}")
-        return None
-
-    def gone(self, name):
-        return f"{DB[name]} still exists" if self.exists(DB[name]) else None
 
     # ---- disk
     def disk(self, label):
@@ -655,8 +665,9 @@ class LiveOps:
 
     def close(self):
         """The end of the stage, whatever came before: writers, server, every
-        W1 database, pgbouncer. Returns what went wrong; run_stage() then
-        kills any process that is left. The limit raises nothing in here."""
+        database that this stage asked for (sweep()), pgbouncer. The seeds
+        stay. Returns what went wrong; run_stage() then kills any process
+        that is left. The limit raises nothing in here."""
         problems = []
 
         def attempt(step, *args):
@@ -668,15 +679,7 @@ class LiveOps:
                 problems.append(told)
         attempt(self.kill_writers)
         attempt(self.stop_server)
-        for name, db in DB.items():
-            try:
-                there = self.exists(db)
-            except Exception as e:
-                problems.append(repr(e))
-                continue
-            if there:
-                for step in (self.hold, self.wait_empty, self.drop, self.gone):
-                    attempt(step, name)
+        problems += self.sweep()
         if self.pgb is not None:
             attempt(lambda: None if self.bc.stop(self.pgb) else "pgbouncer was killed")
         return problems
@@ -691,9 +694,10 @@ def self_test():
     except ValueError:
         pass
     ids = ["a1", "a2"]
-    texts = {"rows": rows_sql(ids, ROW_FIELDS), "targets": rows_sql(ids, TARGET_FIELDS), "pages": pages_sql(ids),
+    texts = {"rows": rows_sql(ids, wc.ROW_FIELDS), "targets": rows_sql(ids, wc.TARGET_FIELDS), "pages": pages_sql(ids),
              "blocks": blocks_sql(ids), "chunks": chunks_sql(ids), "untouched": untouched_sql(ids),
              "choose": choose_sql(2000), "external": external_sql(ids), "fpi": fpi_sql("0/1A", "1/FF"),
+             "flushed": flushed_sql("1/FF"),
              "grow": grow_sql([{"id": "a1"}, {"id": "a'2"}], 3, 1_764_000_000_123), "counters": COUNTERS_SQL,
              "uncertified": UNCERTIFIED_SQL, "sizes": SIZES_SQL}
     for name, text in texts.items():
@@ -706,6 +710,7 @@ def self_test():
         assert text.lstrip().split()[0] in ("SELECT", "WITH"), name
     assert "ORDER BY u.ord" in texts["rows"] and "WITH ORDINALITY" in texts["rows"] and "LEFT JOIN" in texts["rows"]
     assert "'history', to_json(a.history)" in texts["rows"] and 'a."timeout"' in texts["targets"]
+    assert "'row_md5', md5(a::text)" in texts["rows"] and "'row_md5', md5(a::text)" in texts["targets"]
     assert "LIMIT 2000" in texts["choose"] and "md5(id)" in texts["choose"]
     assert "<> ALL(ARRAY['a1','a2']::text[])" in texts["untouched"]
     grow = texts["grow"]
@@ -720,9 +725,11 @@ def self_test():
         fields.index(x) for x in ("n.rid", "a.event", "a.severity", "a.status", "n.value", "a.text", "'value'",
                                   "timestamp", "'bench'", "a.timeout"))
     assert "'0/1A'::pg_lsn, '1/FF'::pg_lsn, false" in texts["fpi"] and "reldatabase" in texts["fpi"]
-    for bad in ("0/1A'", "x", "0/G"):
+    assert "flush" not in texts["fpi"] and "pg_get_wal" not in texts["flushed"]
+    for make, bad in ((fpi_sql, ("0/1", "0/1A'")), (fpi_sql, ("0/1", "x")), (fpi_sql, ("0/G", "0/1")),
+                      (fpi_sql, ("0/2", "0/1")), (flushed_sql, ("0/1A'",)), (flushed_sql, ("x",))):
         try:
-            fpi_sql("0/1", bad)
+            make(*bad)
             raise AssertionError(f"accepted: {bad}")
         except ValueError:
             pass
@@ -746,14 +753,257 @@ def self_test():
 
     import write_suite
     called = {n for n, f in inspect.getmembers(write_suite.FakeOps, inspect.isfunction)
-              if not n.startswith("_") and n not in ("op", "write_one", "duplicate")}
+              if not n.startswith("_") and n not in ("op", "write_one", "duplicate", "project", "born")}
     for name in called:
         live, model = getattr(LiveOps, name), getattr(write_suite.FakeOps, name)
         if name not in ("time", "monotonic", "sleep"):
             want = [p.name for p in inspect.signature(model).parameters.values()][1:]
             got = [p.name for p in inspect.signature(live).parameters.values()][1:]
             assert len(want) == len(got), (name, want, got)
-    print("write_ops self-test: passed (helpers and SQL texts only; no server)")
+    self_test_life()
+    print("write_ops self-test: passed (helpers, SQL texts and a stub; no server)")
+
+
+def self_test_life():
+    """LiveOps' own steps on a stub of bench_compare: which statements it
+    sends for a database and which it does not. The stub knows these texts
+    and nothing of PostgreSQL."""
+    import re
+
+    class Stub:
+        def __init__(self, dbs=()):
+            self.dbs, self.sent, self.active, self.next = {d: 5 for d in dbs}, [], {}, None
+
+        def psql(self, db, text, capture=True):
+            self.sent.append((db, text))
+            m = re.fullmatch(r"SELECT oid FROM pg_database WHERE datname = '(\w+)'", text)
+            if m:
+                return str(self.dbs.get(m[1], ""))
+            if text == "SELECT datname FROM pg_database WHERE datname LIKE 'bench%'":
+                return "\n".join(d for d in self.dbs if d.startswith("bench"))
+            m = re.fullmatch(r"SELECT count\(\*\) FROM pg_stat_activity WHERE datname = '(\w+)' "
+                             r"AND backend_type <> 'autovacuum worker'", text)
+            if m:
+                return "0"
+            m = re.fullmatch(r"CREATE DATABASE (\w+) TEMPLATE (\w+) OID (\d+)", text)
+            if m:
+                if self.next == "killed":
+                    self.active[text] = m
+                    raise write_db.Killed
+                if m[1] in self.dbs or m[2] not in self.dbs:
+                    raise subprocess.CalledProcessError(1, "psql")
+                self.dbs[m[1]] = int(m[3])
+                return ""
+            m = re.fullmatch(r"DROP DATABASE IF EXISTS (\w+)", text)
+            if m:
+                del self.dbs[m[1]]
+                return ""
+            m = re.fullmatch(r"SELECT (count\(\*\)|count\(pg_terminate_backend\(pid\)\)) FROM pg_stat_activity "
+                             r"WHERE pid <> pg_backend_pid\(\) AND state = 'active' AND query LIKE "
+                             r"'CREATE DATABASE %' AND right\(query, (\d+)\) = '( OID \d+)'", text)
+            if m:
+                assert int(m[2]) == len(m[3])
+                found = [t for t in self.active if t.endswith(m[3])]
+                if "terminate" in m[1]:
+                    for t in found:
+                        del self.active[t]
+                return str(len(found))
+            if text.startswith("SELECT count(*) FROM pg_indexes"):
+                return "1"
+            raise AssertionError(f"the stub does not know {text!r}")
+
+        def seed(self, record):
+            self.sent.append(("seed", ""))
+            self.dbs["bench_seed"] = 6
+
+        def start_pgbouncer(self):
+            class Proc:
+                poll = staticmethod(lambda: None)
+            return Proc()
+
+        def stop(self, proc):
+            return True
+
+    class Pgt:
+        SEED_TEMPLATE = "bench_seed_pgtune"
+
+        def __init__(self):
+            self.told = []
+
+        def seed(self, bc, record):
+            bc.dbs["bench_seed_pgtune"] = 7
+
+        def pgbouncer_admin(self, bc, command):
+            self.told.append(command)
+
+    def live(dbs=()):
+        ops = LiveOps.__new__(LiveOps)
+        write_db.Databases.__init__(ops)
+        ops.bc, ops.pgt, ops.record, ops.pgb, ops.proc, ops.writers = Stub(dbs), Pgt(), {}, None, None, []
+        ops.disk, ops.pause = lambda label: None, lambda: None
+        return ops
+    fresh = {"name": "fresh"}
+    # A cluster with any benchmark database is refused before the first statement that makes one.
+    for name in ("bench_seed", "bench_seed_pgtune", "bench_w1_cell", "bench_other"):
+        ops = live([name])
+        try:
+            ops.seed()
+            raise AssertionError("accepted")
+        except RuntimeError as e:
+            assert "not a fresh cluster" in str(e) and name in str(e)
+        assert ops.bc.sent == [("postgres", "SELECT datname FROM pg_database WHERE datname LIKE 'bench%'")]
+    ops = live(["postgres", "template1"])
+    ops.seed()
+    ops.create("fresh", "bench_seed_pgtune")
+    ops.make_copy("cell", fresh)
+    assert 2 ** 30 <= ops.bc.dbs["bench_w1_cell"] < 2 ** 31 and ops.ours("cell") is True
+    assert [ops.hold("cell"), ops.wait_empty("cell"), ops.drop("cell"), ops.gone("cell")] == [None] * 4
+    ops.make_copy("cell", fresh)
+    assert ops.pgt.told == ["KILL bench_w1_cell", "RESUME bench_w1_cell"]
+    # The end of the stage drops what it made, and the seeds stay.
+    assert ops.close() == [] and set(ops.bc.dbs) == {"postgres", "template1", "bench_seed", "bench_seed_pgtune"}
+    ops.kill_writers, ops.bc.stop = lambda: "a writer was left", lambda proc: False
+    assert ops.close() == ["a writer was left", "pgbouncer was killed"]
+    # A database of another session with the cell's name, at the stage's start
+    # and after a cell of it: refused, and no statement or pool command is for it.
+    for earlier in (False, True):
+        ops = live()
+        ops.seed()
+        ops.create("fresh", "bench_seed_pgtune")
+        if earlier:
+            ops.make_copy("cell", fresh)
+            for step in (ops.hold, ops.wait_empty, ops.drop, ops.gone):
+                assert step("cell") is None
+        ops.bc.dbs["bench_w1_cell"], ops.bc.sent, ops.pgt.told = 42, [], []
+        try:
+            ops.make_copy("cell", fresh)
+            raise AssertionError("made")
+        except RuntimeError as e:
+            assert "bench_w1_cell exists already" in str(e)
+        told = [ops.hold("cell"), ops.wait_empty("cell"), ops.drop("cell"), ops.gone("cell")]
+        assert told[:2] == [None, None] and "not of this stage" in told[2] and "still exists" in told[3]
+        assert ops.close() == (told[2:] if earlier else []) and ops.bc.dbs["bench_w1_cell"] == 42
+        assert not [t for _, t in ops.bc.sent if "bench_w1_cell" in t and not t.startswith("SELECT oid")]
+        assert not [c for c in ops.pgt.told if "bench_w1_cell" in c]
+    # A CREATE whose psql was killed, beside one of another session: only this one is ended.
+    ops = live()
+    ops.seed()
+    ops.create("fresh", "bench_seed_pgtune")
+    ops.bc.next = "killed"
+    try:
+        ops.make_copy("cell", fresh)
+        raise AssertionError("made")
+    except write_db.Killed:
+        pass
+    theirs = "CREATE DATABASE bench_w1_cell TEMPLATE bench_w1_fresh OID 2222222222"
+    ops.bc.active[theirs] = None
+    assert len(ops.bc.active) == 2
+    assert [ops.hold("cell"), ops.wait_empty("cell"), ops.drop("cell"), ops.gone("cell")] == [None] * 4
+    assert list(ops.bc.active) == [theirs] and ops.close() == []
+    # The constructor itself, with the stubs in place of the two modules: it
+    # seeds a fresh cluster, and it seeds nothing when it refuses.
+    import tempfile
+    argv, rows = sys.argv, os.environ.get("PGTUNE_ROWS")
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            for dbs, vcpus, first, profile, words in (
+                    (["postgres"], 4, folder, "full", None), (["postgres"], 2, folder, "tiny", None),
+                    (["bench_seed"], 4, folder, "full", "not a fresh cluster"),
+                    (["bench_w1_cell"], 4, folder, "tiny", "not a fresh cluster"),
+                    (["postgres"], 2, folder, "full", "2 vCPUs"), (["postgres"], 4, "other", "full", "first argument")):
+                stub = Stub(dbs)
+                stub.VCPUS = vcpus
+                sys.modules["bench_compare"], sys.modules["pgtune_suite"] = stub, Pgt()
+                sys.argv = ["write_suite.py", first]
+                try:
+                    ops = LiveOps(Path(folder), profile, 1234)
+                    told = None
+                except RuntimeError as e:
+                    told = str(e)
+                if words:
+                    assert words in (told or "") and ("seed", "") not in stub.sent and set(stub.dbs) == set(dbs), told
+                else:
+                    assert told is None and ("seed", "") in stub.sent and ops.pgb is not None, told
+                    assert ops.arm == f"alerta-{vcpus}x4-pgb-safe-idx-pgt" and os.environ["PGTUNE_ROWS"] == "1234"
+                    assert (Path(folder) / "raw").is_dir() and ops.issued == {} and ops.held == set()
+        finally:
+            sys.argv = argv
+            del sys.modules["bench_compare"], sys.modules["pgtune_suite"]
+            os.environ.pop("PGTUNE_ROWS")
+            if rows is not None:
+                os.environ["PGTUNE_ROWS"] = rows
+    # No pgbouncer: told, and the copy can still be dropped.
+    ops = live()
+    ops.seed()
+    ops.create("fresh", "bench_seed_pgtune")
+    ops.pgb = None
+    assert ops.hold("fresh") == "pgbouncer is not running" and ops.drop("fresh") is None and ops.gone("fresh") is None
+    # The template "fresh" is made with its extensions and the index, and it
+    # is closed only when its pool is held and nobody is on it.
+    ops = live()
+    ops.seed()
+    ops.bc.FAST_INDEX = "CREATE INDEX the_arms_index"
+    real_psql, sent = ops.bc.psql, []
+
+    def more(db, text, capture=True):
+        sent.append((db, text))
+        if "pg_available" in text:
+            return "1"
+        if text.startswith(("CREATE EXTENSION", "CREATE INDEX", "VACUUM", "ALTER DATABASE")):
+            return ""
+        return real_psql(db, text, capture)
+    ops.bc.psql = more
+    ops.make_base("fresh")
+    db = DB["fresh"]
+    assert [t for d, t in sent if d == db] == [*(f"CREATE EXTENSION {e}" for e in EXTENSIONS), ops.bc.FAST_INDEX,
+                                               "VACUUM (ANALYZE)"]
+    closing = ("postgres", f"ALTER DATABASE {db} WITH ALLOW_CONNECTIONS false")
+    pgb, ops.pgb = ops.pgb, None
+    assert "pgbouncer is not running" in ops.freeze("fresh") and closing not in sent
+    ops.pgb, ops.empty = pgb, lambda db: False
+    assert "a backend is still on" in ops.freeze("fresh") and closing not in sent
+    ops.empty = lambda db: closing not in sent
+    assert "a backend came to" in ops.freeze("fresh") and sent[-1] == closing
+    ops.empty = lambda db: True
+    assert ops.freeze("fresh") == "" and ops.pgt.told == [f"KILL {db}"] * 3
+    # What else the stub can show: a copy without the arm's index and a missing extension are refused, and a
+    # second server is not started.
+    ops = live()
+    ops.seed()
+    ops.create("fresh", "bench_seed_pgtune")
+    real_psql = ops.bc.psql
+    ops.bc.psql = lambda db, text, capture=True: "0" if "pg_indexes" in text else real_psql(db, text)
+    try:
+        ops.make_copy("cell", fresh)
+        raise AssertionError("made")
+    except RuntimeError as e:
+        assert "does not have the arm's index" in str(e)
+    ops.bc.psql = lambda db, text, capture=True: ("0" if "pg_available" in text else real_psql(db, text))
+    try:
+        ops.make_base("aged1")
+        raise AssertionError("made")
+    except RuntimeError as e:
+        assert "extensions not available" in str(e) and "aged1" not in ops.issued
+    ops.proc = object()
+    try:
+        ops.start_server("cell", "x")
+        raise AssertionError("started")
+    except RuntimeError as e:
+        assert "a server is running" in str(e)
+    # The WAL: the position first, in its own statement, and no scan without it.
+    for flushed, want in ((True, ["flushed", "scan"]), (False, ["flushed"])):
+        ops, sent = live(), []
+
+        def sql(db, text):
+            assert db == "bench_w1_cell"
+            sent.append("scan" if "pg_get_wal_block_info" in text else "flushed")
+            return ({"images": 1, "bytes": 2, "alerts_heap_images": 1, "toast_images": 0} if sent[-1] == "scan"
+                    else flushed)
+        ops.sql = sql
+        told = write_db.read_fpi(ops.flushed, ops.scan, "0/1", "0/9")
+        assert sent == want and told["complete"] is flushed, (sent, told)
+    told = write_db.read_fpi(ops.flushed, ops.scan, "0/1", "x")
+    assert told["complete"] is False and sent == ["flushed"]
 
 
 if __name__ == "__main__":

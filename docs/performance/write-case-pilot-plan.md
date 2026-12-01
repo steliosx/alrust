@@ -8,25 +8,34 @@ are the plan's own; where a figure is expected and not read, it says so.
 The sources are `scripts/bench/write_client.py` (one writer),
 `scripts/bench/write_checks.py` (the pure checks and their self-test),
 `scripts/bench/write_suite.py` (the order of work, the rules that score a
-cell, and a self-test on a model) and `scripts/bench/write_ops.py` (SQL,
-pgbouncer, Alerta and processes). **No line of `write_ops.py` has been
-executed against a server.** The model's self-test shows the order of work
-and the rules, and nothing about the SQL or the processes.
+cell, and a self-test on a model), `scripts/bench/write_db.py` (which database
+a stage may touch, and when the WAL may be read; the live half and the model
+both inherit it) and `scripts/bench/write_ops.py` (SQL, pgbouncer, Alerta and
+processes). **No line of `write_ops.py` has been executed against a server.**
+The self-tests show the order of work and the rules, and which statements are
+sent for a database. They show nothing about what the SQL or the processes do.
 
 ## Stages and their limits
 
 Each stage is started by hand and refused without `--agreed` and the full
 checked-out commit, and with a changed file in the checkout's scripts,
-workflows or reference. No workflow starts any of them.
+workflows or reference. No workflow starts any of them. Each stage needs its
+own fresh cluster: it refuses to start when any database named `bench...`
+exists, before it makes one, and the two seed databases stay at its end.
 
 - **check** (correctness only): 1,000 alerts, 16 targets, one repetition of
   five cells (B and C1 and FT and A1 at c = 8, B at c = 1). It reads no
-  performance counter and has no settling wait, and it is never scored. Its
-  requests are a fixed list (`tiny_requests()`, 242 in all): 2 for the
-  growth to depth 3, 32 for the aging, and 48, 48, 32, 32 and 48 for B, C1
-  and FT at c = 8 (FT: 16 reads and 16 writes), B at c = 1, and A1 (8
-  clients, 2 and 4 requests each). Limit: 240 s, then 60 s for the cleanup; after that
-  every process that it started is killed. It verifies: the fixture and the
+  performance counter and has no settling wait, and it is never scored. A
+  successful run needs **at least 1,242 workload requests and, beside them,
+  the readiness probes**: 1,000 `POST /alert` for the seed through Alerta
+  (`bench_compare.seed()`), and after the seed a fixed list of 242
+  (`tiny_requests()`): 2 for the growth to depth 3, 32 for the aging, and
+  48, 48, 32, 32 and 48 for B, C1 and FT at c = 8 (FT: 16 reads and 16
+  writes), B at c = 1, and A1 (8 clients, 2 and 4 requests each). The probes
+  are the polls of each of the eight server starts (the seed, the growth, the
+  aging and the five cells) until it answers; their number depends on how long
+  a start takes. Limit: 240 s, then 60 s for the cleanup; after that every
+  process that it started is killed. It verifies: the fixture and the
   arm's index, the extensions, the target rules, the growth
   statement against real requests, aging, every check of a phase and of the
   rows, the untouched rows, FT's page check, and the copy's life from its
@@ -38,7 +47,16 @@ workflows or reference. No workflow starts any of them.
 - **cells**: the 30 cells, or named ones. It needs the record of a complete
   pilot of the same commit, and the middle depth is an input and never chosen
   here. Limit 3,900 s, then
-  180 s. Whether 30 cells fit one job is not known; the names select a part.
+  180 s. No split into jobs is fixed, and none is decided before there are
+  agreed timing and disk measurements that include preparation and cleanup.
+  The bulk alerts get random ids, so each stage chooses its targets from its
+  own seed: **the pilot, the cells stage and any two parts of it are
+  independent samples of targets** and never a paired comparison. Cells that
+  are compared with each other must be in one stage, on one fixture. The
+  record of each stage has the commit and the digest of its target list; the
+  cells stage's also has the digest of the pilot's file and the names of its
+  cells. With one fresh cluster for each stage, `pilot.json` must be carried
+  from the pilot's job to the cells' job.
 
 ## The arm, the templates and one copy at a time
 
@@ -53,6 +71,24 @@ workflows or reference. No workflow starts any of them.
   checks, from the maintenance database, that no backend is on the template.
 - The receive ids of the aging are the template's ledger, by the alert's own
   id; every cell gets its own copy of it.
+- **Ownership.** Every `CREATE DATABASE` of a stage asks for its own random
+  OID, noted before the statement is sent. A database is the stage's if and
+  only if the one that has the name now has an OID that the stage asked for.
+  Only such a database has its sessions waited for or is dropped, in a cell's
+  end and in the stage's. pgbouncer's `KILL` is sent for it, and for a name
+  that the stage asked for and that has no database now (its own `CREATE` may
+  not have ended). A database of another session with one of the names is left
+  as it is, and the stage stops. A `CREATE` whose client was
+  killed at the limit is known by the OID in its text: it is ended, or, if it
+  commits first, its database is dropped. (Between the check of the OID and
+  the `DROP` another session could replace the database: PostgreSQL drops by
+  name. The check does not exclude that moment.)
+- **Depth.** A template gets its name's depth only when every one of its
+  targets has that many history entries, read from the table after the aging
+  and the VACUUM; every cell checks it again on its own copy, for all the
+  targets, before its first request; and a fraction of external storage is
+  accepted only when the least and the greatest depth of all the targets in
+  the same statement are the depth that it is recorded for.
 - One writable copy exists at a time and always has the same name. At the
   end of a cell, also after an error or at the limit: the writers are
   stopped, then the server; pgbouncer's `KILL` is given for that database
@@ -238,31 +274,50 @@ arm. Two people must choose the same one:
 - **Full-page images:** counted in the WAL itself between the two insert
   positions, for this database only (`pg_get_wal_block_info` of
   `pg_walinspect`), because `pg_stat_wal` has no reading that is certain to
-  hold the measured rounds and only them. If the WAL cannot be read (a
-  segment that is gone, an end that is not yet flushed, no extension) the
-  figure is withheld with the reason.
-- **Flags:** a checkpoint that completed inside the measured interval, or
-  that the counters already show (requested or timed), flags the cell; one
-  that only began may be missed. So does an autovacuum or autoanalyze of `alerts` or of
-  its TOAST table between the two counter readings (wider than the interval).
-  A flag is printed beside the number in every table that shows it.
-- **An autoanalyze is expected in most cells** (arithmetic, not read): a new
-  copy starts with zero counters and 100,000 rows, so the threshold is 10,050
-  changed rows, which is 3,350 writes of three updates. Every cell but FT
-  passes it inside its measured rounds, and whether the launcher comes in
-  that minute is chance. Autovacuum is part of the control, so this file does
-  not turn it off; what to do about it is a question for the review.
+  hold the measured rounds and only them. The function cuts an end that is not
+  on disk yet without an error, so the flushed position is compared with the
+  end in a statement of its own, and the WAL is read only after that statement
+  said that the end is on disk. If it did not, or the WAL cannot be read (a
+  segment that is gone, no extension) or the answer is not a whole reading,
+  the figure is withheld with the reason; nothing is taken from a part. The
+  table says in how many of the scored repetitions the figure is valid, and
+  names the others. The cluster's WAL insert bytes are another figure with
+  its own label.
+- **Flags, for each repetition:** a checkpoint that completed inside the
+  measured interval, or that the counters already show (requested or timed);
+  one that only began may be missed. And an autovacuum or autoanalyze of
+  `alerts` or of its TOAST table that the counters show between the two
+  readings (wider than the interval). A flag is printed beside the number in
+  every table that shows it. A repetition without one is not shown to be free
+  of maintenance: a run that has not reported yet is not in the counters.
+- **Maintenance stays on:** autovacuum and autoanalyze are part of the
+  control. Two things are kept apart. *Observed* is what the counters show,
+  for the phase before the measured one and for the measured rounds, with the
+  raw readings of both ends in the record. *Estimated eligibility* is
+  arithmetic, for `alerts` alone (its TOAST table has an observed flag and no
+  estimate): the changes since the last analyze (or the estimated dead rows)
+  at the interval's end against the threshold from the settings and
+  `reltuples`. It says only that a launcher that came then could have started
+  one. A new copy has 100,000 rows and zero counters, so the threshold for an
+  analyze is 10,050 changed rows, 3,350 writes of three updates. At c = 8 the
+  measured rounds alone are 12,000 updates. At c = 1 they are 6,000, below it:
+  there it can be crossed only together with the 6,000 of the warm-up, and
+  when depends on when maintenance last ran. FT at either c has 6,000 and no
+  warm-up, and stays below. Every group in which one scored repetition has a
+  flag (or observed maintenance before the measured rounds) is printed again
+  with each repetition's values, its flags and its estimate on its own line.
 - Every repetition's values and the spread; a median is never given alone.
 
 ## First touch (FT)
 
-FT is a fresh copy of the template, 2,000 targets each written once with a
-changing value, no warm-up of a target, c = 8 and c = 1, scored on their own
-and not averaged with the other cells. It measures the first write to each
-target after the stated read preparation: like every cell, its targets, their
-pages and every other row are read before the measured round, the same rows
-in the same order at the same point, so the table is in memory and only the
-first write is new.
+FT is labelled **"first write per target after read preparation"**. It is a
+fresh copy of the template, 2,000 targets each written once with a changing
+value, no warm-up of a target, c = 8 and c = 1, scored on their own and not
+averaged with the other cells. It is not the cost of a warm duplicate path:
+the handler of a duplicate can still incur first-use costs. Like every other
+cell, its targets, their pages and every other row are read before the
+measured round, the same rows in the same order at the same point, so the
+table is in memory and only the first write is new.
 
 - **Warming without writing to `alerts`.** Before the measured round, 8
   clients send 50 `GET /alerts/count` each. That warms the server's workers,
@@ -272,9 +327,11 @@ first write is new.
   could land on a target's page, and on the small fixture almost always
   would: the page check would then refuse a correct run. The duplicate path
   itself is therefore not warmed: each backend's first write also loads that
-  path's catalog entries.) Every read must be answered 200, the alerts
-  table's counters must not move, every target's row and ctid must be the
-  same, and the line pointers in use and the free bytes (from `pageinspect`)
+  path's catalog entries. Codex agreed to the reads in place of the writes,
+  74d458bc, A.) Every read must be answered 200, the alerts
+  table's counters must not move, every target's whole row (`md5(a::text)`, so
+  every column and not only those that the observers name) and ctid must be
+  the same, and the line pointers in use and the free bytes (from `pageinspect`)
   of every target's block must be the same before and after. Both readings of
   the blocks are kept beside the results. A change makes the cell unscored.
 - The counters are reconciled after the reads; then comes a CHECKPOINT, then
@@ -357,8 +414,10 @@ not executed).
 - **A1 only.** No order of completion is assumed: the answers' count, the
   duplicate_count sum, the ids' freshness and distinctness over both phases, the row's event and
   severity, and that its `last_receive_id` is one of the answers' ids.
-- **Untouched.** The alert count is unchanged and a digest of every row that
-  is not a target is unchanged.
+- **Untouched.** The alert count is unchanged, and so is a digest of every
+  whole row that the cell does not write: in A1 that is all the other 1,999
+  targets too. The reading of a target has the digest of its whole row as
+  well, in every cell, so the observers read the same in each.
 - A checkpoint or an autovacuum in a measured interval flags the cell (above).
 
 ## Retention

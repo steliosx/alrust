@@ -21,6 +21,12 @@ HISTORY_FIELDS = ("id", "event", "severity", "status", "value", "text", "type",
 LIMIT = 100          # Alerta's HISTORY_LIMIT
 MID_FALLBACK = 50
 MID_FIRST, MID_LAST = 2, 99
+# What the observers read of one alert (write_ops.rows_sql() and the model both
+# take the list from here). row_md5 is the digest of the whole row as PostgreSQL
+# prints it, every column: two readings that agree in it are of an equal row.
+ROW_FIELDS = ("id", "duplicate_count", "value", "status", "event", "severity", "last_receive_id", "history",
+              "row_md5")
+TARGET_FIELDS = (*ROW_FIELDS, "resource", "environment", "service", "text", "timeout")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -354,14 +360,33 @@ def population_problems(case, intended, rows, profile="full"):
     return out
 
 
+def depth_problems(rows, depth):
+    """Every target's own number of history entries against the depth that
+    the template is named for."""
+    wrong = [r for r in rows if len(r.get("history") or []) != depth]
+    return [f"{len(wrong)} of {len(rows)} targets do not have {depth} history entries: "
+            + ", ".join(f"{r.get('id')} has {len(r.get('history') or [])}" for r in wrong[:3])] if wrong else []
+
+
+def external_reading(out, count, depth):
+    """(fraction external, size) of the targets, from one reading of them
+    all, or ValueError when a target is missing or is not at the depth."""
+    if out["rows"] != count:
+        raise ValueError(f"{out['rows']} of {count} targets")
+    if not out["depth"]["min"] == out["depth"]["max"] == depth:
+        raise ValueError(f"the targets have {out['depth']['min']} to {out['depth']['max']} history entries, "
+                         f"{depth} expected")
+    return out["external"] / count, out["size"]
+
+
 def untouched_problems(before, after):
-    """Other alerts: the row count and a digest of every row that is not a
-    target, before and after."""
+    """Other alerts: the row count and a digest of every whole row that the
+    cell does not write, before and after."""
     out = []
     if before["alerts"] != after["alerts"]:
         out.append(f"{after['alerts']} alerts, {before['alerts']} before: an alert was made or lost")
     if before["other_digest"] != after["other_digest"]:
-        out.append("a row that is not a target changed")
+        out.append("a row that the cell does not write changed")
     return out
 
 
@@ -929,6 +954,31 @@ def self_test():
     except ValueError:
         pass
     assert start_blocks(["(4,1)", "(4,2)", "(5,1)"]) == {"targets": 3, "distinct_blocks": 2}
+    # The depth of every target, and the one reading of all of them.
+    deep = [{"id": f"a{i}", "history": [{}] * 3} for i in range(4)]
+    assert depth_problems(deep, 3) == [] and depth_problems([], 3) == []
+    for change in ([{}] * 2, [{}] * 4, [], None):
+        told = depth_problems(deep[:2] + [dict(deep[2], history=change)] + deep[3:], 3)
+        assert told == [f"1 of 4 targets do not have 3 history entries: a2 has {len(change or [])}"], told
+    assert depth_problems(deep, 4)[0].startswith("4 of 4 targets")
+    reading = {"rows": 4, "external": 3, "size": {"min": 1}, "depth": {"min": 3, "max": 3}}
+    assert external_reading(reading, 4, 3) == (0.75, {"min": 1})
+    for change, count, depth in (({}, 5, 3), ({}, 4, 2), ({"rows": 3}, 4, 3), ({"depth": {"min": 2, "max": 3}}, 4, 3),
+                                 ({"depth": {"min": 3, "max": 4}}, 4, 3),
+                                 ({"depth": {"min": None, "max": None}}, 4, 3)):
+        try:
+            external_reading({**reading, **change}, count, depth)
+            raise AssertionError(f"accepted: {change}")
+        except ValueError:
+            pass
+    assert "row_md5" in ROW_FIELDS and set(ROW_FIELDS) < set(TARGET_FIELDS)
+    # A time with an offset is that time; one without is UTC. A value that is
+    # already the newest adds no entry, between two that do.
+    assert micros("1970-01-01T01:00:00+01:00") == 0 == micros("1970-01-01T00:00:00")
+    row = model_alert(1, 1, base)
+    target = {"event": "E", "severity": "major", "status": "open", "text": "t", "user": "bench", "timeout": 1}
+    sent = [{"value": v, "receive_id": f"w{k}", "create_ms": base + k} for k, v in enumerate(("x", "x", "y"))]
+    assert [e[0] for e in expected_history(target, row["history"], sent)] == ["w2", "w0", "seed-1-0"]
     print("write_checks self-test: passed")
 
 

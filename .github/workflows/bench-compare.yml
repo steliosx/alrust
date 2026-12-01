@@ -107,6 +107,7 @@ jobs:
         run: |
           python3 -I -B scripts/bench/write_checks.py --self-test
           python3 -I -B scripts/bench/write_client.py --self-test
+          python3 -I -B scripts/bench/write_db.py --self-test
           python3 -I -B scripts/bench/write_ops.py --self-test
           python3 -I -B scripts/bench/write_suite.py --self-test
       # A suite without PostgreSQL 19 must not care about port 5433. Only

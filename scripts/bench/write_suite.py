@@ -1,17 +1,18 @@
 """The write case W1: the order of work and its rules (no server here).
 
 The plan is docs/performance/write-case-pilot-plan.md. Everything that talks
-to PostgreSQL, pgbouncer, Alerta or a process is in write_ops.py; this file
-has the order in which it is called, the rules that score a cell, and a
-self-test that runs the order on a model. The self-test shows the order of
-work and the rules. It does not show that a line of write_ops.py works.
+to PostgreSQL, pgbouncer, Alerta or a process is in write_ops.py; which
+database a stage may touch is in write_db.py; this file has the order in which
+it is called, the rules that score a cell, and a self-test that runs the order
+on a model. The self-test shows the order of work and the rules. It does not
+show that a line of write_ops.py works.
 
 Stages, each refused without --agreed <the checked-out commit> and with a
 changed file in the checkout, so a run names the exact source that was
 agreed. No workflow starts any of them.
   check   correctness only, on 16 targets of 1,000 alerts: the fixture, the
           growth to depth 3 against two real requests, the aging, and five
-          cells (tiny_requests() lists every request). No counters and no
+          cells (tiny_requests() lists every request after the seed). No counters and no
           waits for them. It is never scored. Limit: 240 s, then 60 s for the
           cleanup, then every process that it started is killed.
   pilot   the middle depth, on 2,000 targets of 100,000 alerts; writes
@@ -23,7 +24,9 @@ agreed. No workflow starts any of them.
 A cell: one writable copy of a frozen template, always the same name, one at
 a time. Its pool is held (pgbouncer KILL) and its backends are gone before it
 is dropped, and the hold is released only when the next copy of that name
-exists. If a copy cannot be shown to be gone, no further cell starts.
+exists. If a copy cannot be shown to be gone, no further cell starts. A
+database of the same name that another session made is never touched, and
+each stage needs a fresh cluster (its seeds stay).
 
 Standard library only; run with `python3 -I`.
 Arguments: <out directory> --stage check|pilot|cells --agreed <commit>
@@ -34,6 +37,7 @@ Arguments: <out directory> --stage check|pilot|cells --agreed <commit>
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import signal
@@ -45,8 +49,10 @@ from pathlib import Path
 # `python3 -I` leaves the script's directory off the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import write_checks as wc  # noqa: E402
+import write_db  # noqa: E402
 
 ROWS = {"full": 100000, "tiny": 1000}
+SEED_POSTS = 1000       # bench_compare.SEED_ALERTS; the rest of the full table is made in SQL
 TARGET_COUNT = {"full": wc.TARGETS, "tiny": 16}
 REPS = {"full": 3, "tiny": 1}
 AGING = ("B", 8, True)  # two whole rounds of fixed-value duplicates
@@ -151,7 +157,8 @@ def requests_of(case, clients, count, profile):
 
 
 def tiny_requests():
-    """Every request of the check stage: the bound that Codex asked for."""
+    """Every workload request of the check stage after its seed. The seed is
+    SEED_POSTS more, through Alerta, and the readiness probes are not counted."""
     cells = {cell_name(c, n, t, 0): sum(requests_of(c, n, TARGET_COUNT["tiny"], "tiny")) for c, n, t in TINY_SET}
     return {"growth compared (depth 3)": 2,
             "aging": TARGET_COUNT["tiny"] * wc.phase_rounds(*AGING, "tiny"), **cells}
@@ -232,20 +239,31 @@ def settle(ops, before, accepted):
         ops.sleep(0.5)
 
 
-def flags_of(before, after, marks):
+MAINTENANCE = ("autovacuum", "autoanalyze", "toast_autovacuum")
+
+
+def maintenance_of(before, after):
+    """Observed maintenance between two counter readings, with the raw
+    values, and apart from it an estimate: were there more changes at the
+    second reading than the threshold? The second says only that a launcher
+    that came then could have started it."""
+    return {"observed": [f for f in MAINTENANCE if before[f] != after[f]]
+            + (["maintenance running"] if before["maintenance_running"] or after["maintenance_running"] else []),
+            "estimated_eligible": [n for n, changed, above in (
+                ("autovacuum", "dead_estimate", "vacuum_above"),
+                ("autoanalyze", "mod_since_analyze", "analyze_above")) if after[changed] > after[above]],
+            "raw": [{f: c[f] for f in (*MAINTENANCE, "maintenance_running", "mod_since_analyze", "analyze_above",
+                                       "dead_estimate", "vacuum_above")} for c in (before, after)]}
+
+
+def flags_of(observed, marks):
     """What is printed beside a cell's numbers: a checkpoint between the two
-    boundaries, and an autovacuum or autoanalyze of `alerts` or its TOAST
-    table between the two counter readings (a wider interval)."""
+    boundaries, and the maintenance of `alerts` or its TOAST table that was
+    observed between the two counter readings (a wider interval)."""
     out = []
     if marks and (marks[0]["redo_lsn"], marks[0]["checkpoints"]) != (marks[1]["redo_lsn"], marks[1]["checkpoints"]):
         out.append("checkpoint")
-    if before and after:
-        for f in ("autovacuum", "autoanalyze", "toast_autovacuum"):
-            if before[f] != after[f]:
-                out.append(f)
-        if before["maintenance_running"] or after["maintenance_running"]:
-            out.append("maintenance running")
-    return out
+    return out + observed
 
 
 def block_problems(before, after):
@@ -306,7 +324,7 @@ def figures(cell):
         out["postgres_cpu_ms_per_write"] = 1000 * (m1["postgres_cpu_s"] - m0["postgres_cpu_s"]) / n
         out["cluster_wal_insert_bytes_per_write"] = (m1["mark"]["lsn_bytes"] - m0["mark"]["lsn_bytes"]) / n
         fpi = cell.get("fpi")
-        if fpi and fpi.get("flushed") is True:
+        if fpi and fpi.get("complete") is True:
             out["fpi_per_write"] = fpi["images"] / n
             out["fpi_bytes_per_write"] = fpi["bytes"] / n
     settled = cell.get("settled") or {}
@@ -435,6 +453,11 @@ def scratch(ops, name, template):
         raise error or overrun
 
 
+def external(ops, targets, name, depth):
+    """(fraction, size) at a depth that every one of the targets has."""
+    return wc.external_reading(ops.external(targets, name), len(targets), depth)
+
+
 def compare_growth(ops, template, depth, also_size=None):
     """Grow the first target on two copies, one by SQL and one by real
     requests, and compare. Returns {"problems", "depth", "fractions",
@@ -445,18 +468,18 @@ def compare_growth(ops, template, depth, also_size=None):
     first = targets[0]
     with scratch(ops, "sql", template):
         before = ops.full_row("sql", first["id"])
-        out["fractions"][1], out["sizes"][1] = ops.external(targets, "sql")
+        out["fractions"][1], out["sizes"][1] = external(ops, targets, "sql", 1)
         sql_writes = []
         for k in range(depth - 1):
             sql_writes.append(ops.grow("sql", targets, k, base + k))
-            out["fractions"][k + 2], out["sizes"][k + 2] = ops.external(targets, "sql")
+            out["fractions"][k + 2], out["sizes"][k + 2] = external(ops, targets, "sql", k + 2)
             if (k + 1) % 10 == 0:
                 ops.plain_vacuum("sql")
         synthetic = ops.full_row("sql", first["id"])
         if also_size is not None:
             for k in range(depth - 1, also_size - 1):
                 ops.grow("sql", targets, k, base + k)
-            out["sizes"][also_size] = ops.external(targets, "sql")[1]
+            out["sizes"][also_size] = external(ops, targets, "sql", also_size)[1]
     with scratch(ops, "real", template):
         if ops.full_row("real", first["id"]) != before:
             out["problems"].append("the two scratch copies do not start equal")
@@ -511,18 +534,19 @@ def observe(ops, template, ids, counted):
 def cell_body(ops, spec, template, cell):
     case, clients, profile = spec["case"], spec["clients"], spec["profile"]
     counted = profile == "full"
-    every = [t["id"] for t in template["targets"]]
     targets = template["targets"][:1] if case == "A1" else template["targets"]
     ids = [t["id"] for t in targets]
     problems = cell["problems"]
     ledger = copy.deepcopy(template["ledger"])
     seen = {t: set(ledger.get(target["id"], ())) for t, target in enumerate(targets)}
-    other = ops.untouched("cell", every)
+    # Every row that this cell does not write, targets too (A1 writes one).
+    other = ops.untouched("cell", ids)
     cell["alerts"] = other["alerts"]
     ops.checkpoint()
     ops.start_server("cell", spec["name"])
     start = observe(ops, template, ids, counted)
     problems += wc.population_problems(case, ids, start["rows"], profile)
+    problems += wc.depth_problems(start["rows"] + start["others"], template["depth"])
     cell["population"] = len({r.get("id") for r in start["rows"]} - {None})
     counters = ops.counters() if counted else None
     if problems:
@@ -549,6 +573,7 @@ def cell_body(ops, spec, template, cell):
     if counted:
         sample, told = settle(ops, counters, writes)
         cell["settled"] = {"start": counters, "before": sample, "before_problems": told}
+        cell["maintenance"] = {"before": maintenance_of(counters, sample)}
         problems += [f"before: {m}" for m in told]
         counters = sample
     ready = observe(ops, template, ids, counted)
@@ -578,8 +603,9 @@ def cell_body(ops, spec, template, cell):
         cell["settled"].update({"measured": sample, "measured_problems": told})
         problems += [f"measured: {m}" for m in told]
         m0, m1 = measured["marks"]
-        cell["flags"] = flags_of(counters, sample, (m0["mark"], m1["mark"]))
-        cell["fpi"] = ops.fpi(m0["mark"]["lsn"], m1["mark"]["lsn"])
+        cell["maintenance"]["measured"] = maintenance_of(counters, sample)
+        cell["flags"] = flags_of(cell["maintenance"]["measured"]["observed"], (m0["mark"], m1["mark"]))
+        cell["fpi"] = write_db.read_fpi(ops.flushed, ops.scan, m0["mark"]["lsn"], m1["mark"]["lsn"])
         cell["uncertified"] = ops.uncertified()
     end = observe(ops, template, ids, counted)
     problems += wc.population_problems(case, ids, end["rows"], profile)
@@ -588,7 +614,7 @@ def cell_body(ops, spec, template, cell):
     cell["retention"] = wc.retention(ready["chunks"], end["chunks"])
     if counted:
         cell["sizes"] = {"before": ready["sizes"], "after": end["sizes"]}
-    problems += wc.untouched_problems(other, ops.untouched("cell", every))
+    problems += wc.untouched_problems(other, ops.untouched("cell", ids))
     if not start["others"] == ready["others"] == end["others"]:
         problems.append("a target that A1 does not write changed")
 
@@ -660,13 +686,15 @@ def build_fresh(ops, profile):
     arm's index and the extensions."""
     ops.make_base("fresh")
     ids = ops.choose_targets("fresh", TARGET_COUNT[profile])
-    return freeze(ops, "fresh", ids, {}, profile, None)
+    return freeze(ops, "fresh", ids, {}, profile, None, 1)
 
 
-def freeze(ops, name, ids, ledger, profile, pages_before):
-    """Record a template, its target list included, and close it to every session."""
+def freeze(ops, name, ids, ledger, profile, pages_before, depth):
+    """Record a template, its target list included, and close it to every
+    session. It gets the name of a depth only when every target has it."""
     rows = ops.target_rows(name, ids)
     problems = wc.population_problems("B", ids, rows, profile)
+    problems += wc.depth_problems(rows, depth)
     for r in rows:
         problems += wc.seed_problems(r)
     if problems:
@@ -679,7 +707,10 @@ def freeze(ops, name, ids, ledger, profile, pages_before):
     if told:
         raise SuiteStop(f"template {name} is not closed: {told}")
     return {"name": name, "targets": [make_target(r) for r in rows], "ledger": ledger,
-            "base_ms": first_base(rows), "pages": pages, "page_record": page_summary(pages, pages_before)}
+            "depth": depth, "base_ms": first_base(rows), "pages": pages,
+            # Another seed has other random ids: two stages with different digests are independent samples.
+            "targets_sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest(),
+            "page_record": page_summary(pages, pages_before)}
 
 
 def build_aged(ops, name, fresh, depth, profile):
@@ -713,7 +744,7 @@ def build_aged(ops, name, fresh, depth, profile):
             raise SuiteStop(f"template {name}: {told}")
         ops.vacuum(name)
         ledger = {target["id"]: sorted(seen[t]) for t, target in enumerate(targets)}
-        out = freeze(ops, name, ids, ledger, profile, fresh["pages"])
+        out = freeze(ops, name, ids, ledger, profile, fresh["pages"], depth)
     except BaseException as e:
         # An aged template that is not whole must not stay, the Overrun included.
         told, _ = teardown(ops, name)
@@ -721,7 +752,6 @@ def build_aged(ops, name, fresh, depth, profile):
             raise SuiteStop(f"template {name}: {e!r}; its teardown: {told}") from e
         raise
     out["base_ms"] = max(out["base_ms"], wc.next_base(phase["plans"]), fresh["base_ms"])
-    out["depth"] = depth
     return out
 
 
@@ -739,8 +769,9 @@ def settle_named(ops, name, before, accepted):
 # ---------------------------------------------------------------- the stages
 
 def stage_check(ops, record, save):
-    record["requests"] = tiny_requests()
+    record["requests"], record["seed_requests"] = tiny_requests(), SEED_POSTS
     fresh = build_fresh(ops, "tiny")
+    record["targets_sha256"] = fresh["targets_sha256"]
     record["growth"] = compare_growth(ops, fresh, 3)
     aged = build_aged(ops, "aged1", fresh, 1, "tiny")
 
@@ -755,7 +786,7 @@ def stage_check(ops, record, save):
 
 def stage_pilot(ops, record, save):
     fresh = build_fresh(ops, "full")
-    record["pages"] = fresh["page_record"]
+    record["pages"], record["targets_sha256"] = fresh["page_record"], fresh["targets_sha256"]
     growth = compare_growth(ops, fresh, wc.MID_LAST, wc.LIMIT)
     record.update({"fractions": growth["fractions"], "sizes": growth["sizes"], "problems": growth["problems"],
                    "disk": ops.disk("pilot")})
@@ -768,7 +799,7 @@ def stage_pilot(ops, record, save):
 def external_frozen(ops, template):
     """The external fraction and the size of a frozen template, on a copy of it."""
     with scratch(ops, "sql", template):
-        return ops.external(template["targets"], "sql")
+        return external(ops, template["targets"], "sql", template["depth"])
 
 
 def stage_cells(ops, record, save, mid, names):
@@ -779,7 +810,8 @@ def stage_cells(ops, record, save, mid, names):
         if name in needed:
             templates[name] = build_aged(ops, name, templates["fresh"], depth, "full")
     record["mid_depth"] = mid
-    record["templates"] = {n: {"pages": t["page_record"], "depth": t.get("depth", 1), "base_ms": t["base_ms"],
+    record["templates"] = {n: {"pages": t["page_record"], "depth": t["depth"], "base_ms": t["base_ms"],
+                               "targets_sha256": t["targets_sha256"],
                                "external_fraction_and_size": external_frozen(ops, t)} for n, t in templates.items()}
     record["planned_cells"] = [s["name"] for s in specs]
 
@@ -826,38 +858,77 @@ def spread(values):
     return f"{min(values):.3f} / {statistics.median(values):.3f} / {max(values):.3f}" if values else "-"
 
 
+FIGURES = ("server_cpu_ms_per_write", "postgres_cpu_ms_per_write", "cluster_wal_insert_bytes_per_write",
+           "alerts_row_updates_per_write", "alerts_hot_share", "fpi_per_write")
+TIMES = ("per_s", "p50_ms", "p99_ms")
+
+
+def covered(good, figure):
+    """A figure's spread over the scored repetitions that have it. Page
+    images always say how many those are; another figure when one lacks it."""
+    have = [c for c in good if figure in c["figures"]]
+    lack = [f"r{c['rep']}" for c in good if figure not in c["figures"]]
+    out = spread([c["figures"][figure] for c in have])
+    if lack or (figure == "fpi_per_write" and good):
+        out += f" ({len(have)} of {len(good)}" + (f"; withheld: {', '.join(lack)}" if lack else "") + ")"
+    return out
+
+
+def one(value):
+    return "withheld" if value is None else f"{value:.3f}"
+
+
 def summary(record):
-    """The tables. Every repetition's values are in results.json; here each
-    figure is minimum / median / maximum of the scored repetitions, with the
-    flags beside it, and a cell that is not scored gives no figure."""
+    """The tables. Every repetition's values are in results.json; in the
+    first table each figure is minimum / median / maximum of the scored
+    repetitions, with the flags beside it, and a cell that is not scored
+    gives no figure. A group with observed maintenance or a checkpoint in one
+    repetition is shown again with every repetition on its own line."""
     tiny = record["stage"] == "check"
     lines = [f"# Write case W1, stage {record['stage']}", ""]
     if tiny:
         lines += ["**Plumbing, not a result.** 16 targets of 1,000 alerts, no counters; nothing here is scored.", ""]
     lines += ["WAL bytes are the cluster's, by insert position. Row updates and HOT updates are of `alerts` alone. "
-              "Full-page images are of this database, counted in the WAL. Dead rows are an estimate and have no "
-              "figure.", "",
+              "Full-page images are of this database, counted in the WAL: the scored repetitions that have the figure, "
+              "of all scored ones. Dead rows are an estimate and have no figure. FT is the first write per target "
+              "after read preparation.", "",
               "| case | c | template | scored | requests/s | p50 ms | p99 ms | server CPU ms | PostgreSQL CPU ms "
               "| WAL bytes | row updates | HOT share | page images | flags |",
               "|---|---:|---|---:|---|---|---|---|---|---|---|---|---|---|"]
     groups = {}
     for c in record.get("cells", []):
         groups.setdefault((c["case"], c["clients"], c["template"]), []).append(c)
+    each = []
     for (case, clients, template), cells in groups.items():
         good = [c for c in cells if c["scored"]]
-        row = [spread([c["timing"][k] for c in good]) for k in ("per_s", "p50_ms", "p99_ms")]
-        row += [spread([c["figures"][k] for c in good if k in c["figures"]])
-                for k in ("server_cpu_ms_per_write", "postgres_cpu_ms_per_write",
-                          "cluster_wal_insert_bytes_per_write", "alerts_row_updates_per_write",
-                          "alerts_hot_share", "fpi_per_write")]
+        row = [spread([c["timing"][k] for c in good]) for k in TIMES] + [covered(good, f) for f in FIGURES]
         flags = "; ".join(f"r{c['rep']}: {', '.join(c['flags'])}" for c in cells if c["flags"]) or "-"
         lines.append(f"| {case} | {clients} | {template} | {len(good)}/{len(cells)} | " + " | ".join(row)
                      + f" | {flags} |")
+        told = [c.get("maintenance") or {} for c in good]
+        if any(c["flags"] for c in good) or any(m["before"]["observed"] for m in told):
+            for c, m in zip(good, told):
+                each.append(f"| {case} | {clients} | {template} | r{c['rep']} | "
+                            + " | ".join([one(c["timing"][k]) for k in TIMES]
+                                         + [one(c["figures"].get(f)) for f in FIGURES])
+                            + f" | {', '.join(c['flags']) or '-'} | {', '.join(m['before']['observed']) or '-'} "
+                            + f"| {', '.join(m['measured']['estimated_eligible']) or '-'} |")
+    if each:
+        lines += ["", "Each repetition of every group in which one has a flag, or had maintenance in the phase before "
+                  "the measured one. *Observed* is what the counters show; *eligible* is an estimate from the changes "
+                  "counted at the last reading and the threshold, and says nothing about what ran. A repetition "
+                  "without a flag is not shown to be free of maintenance.", "",
+                  "| case | c | template | rep | requests/s | p50 ms | p99 ms | server CPU ms | PostgreSQL CPU ms "
+                  "| WAL bytes | row updates | HOT share | page images | observed, measured | observed, before "
+                  "| eligible |",
+                  "|---|---:|---|---|---|---|---|---|---|---|---|---|---|---|---|---|", *each, ""]
     for c in record.get("cells", []):
         if tiny and (c["problems"] or c["teardown"]):
             lines.append(f"- FAILED {c['name']}: {(c['problems'] + c['teardown'])[:3]}")
         if not tiny and not c["scored"]:
             lines.append(f"- NOT SCORED {c['name']}: {c['unscored_because'][:3]}")
+        if c["scored"] and (c.get("fpi") or {}).get("complete") is not True:
+            lines.append(f"- PAGE IMAGES WITHHELD {c['name']}: {(c.get('fpi') or {}).get('withheld')}")
     if record.get("stopped"):
         lines += ["", f"STOPPED: {record['stopped']}"]
     return lines
@@ -865,14 +936,20 @@ def summary(record):
 
 # ---------------------------------------------------------------- self-test
 
-class FakeOps:
+class FakeOps(write_db.Databases):
     """A model of write_ops.LiveOps: rows in memory, Alerta's duplicate as
     write_checks' self-test models it, a counter that is late by some
-    readings. `fail` = (operation, n): its n-th call raises."""
+    readings. A reading gives the columns that the live query gives and no
+    other (wc.ROW_FIELDS), and the life of a database is write_db's, as in
+    LiveOps. `fail` = (operation, n): its n-th call raises."""
+
+    TRIES = 3
 
     def __init__(self, profile="tiny", fail=None, late=0, error=RuntimeError):
+        super().__init__()
         self.profile, self.fail, self.late, self.error = profile, fail, late, error
-        self.calls, self.dbs, self.held, self.server, self.frozen = [], {}, set(), None, set()
+        self.calls, self.dbs, self.server, self.frozen = [], {}, None, set()
+        self.oids, self.unfinished, self.swept = {}, {}, None
         self.clock, self.n, self.upd, self.spoil, self.pending, self.stuck = 1000.0, 0, 0, {}, 0, False
         self.kept = {}
 
@@ -900,14 +977,66 @@ class FakeOps:
         new["history"] = (new["history"] + row["history"][1:])[:wc.LIMIT]
         return new
 
+    @staticmethod
+    def project(row, fields):
+        """The columns of the live query; row_md5 is of everything in the row."""
+        out = {f: copy.deepcopy(row.get(f)) for f in fields}
+        out["row_md5"] = hashlib.md5(json.dumps(row, sort_keys=True).encode()).hexdigest() if row else None
+        return out
+
+    # databases: write_db's steps
+    def db(self, name):
+        return name
+
+    def find(self, name):
+        return self.oids.get(name)
+
+    def issue_create(self, name, source, oid):
+        self.op("issue_create", name)
+        if self.spoil.get("create", (None,))[0] == name:
+            self.unfinished[oid] = (name, source)
+            raise Overrun("the psql of a CREATE was killed")
+        self.born(name, source, oid)
+
+    def born(self, name, source, oid):
+        self.oids[name], self.dbs[name] = oid, copy.deepcopy(self.dbs.get(source, {}))
+
+    def creating(self, name, oid, end):
+        if oid not in self.unfinished:
+            return False
+        if end:
+            return True
+        made = self.unfinished.pop(oid)
+        if self.spoil["create"][1] == "commits":
+            self.born(*made, oid)
+        return False
+
+    def empty(self, db):
+        return True
+
+    def kill_pool(self, name):
+        return None
+
+    def resume_pool(self, name):
+        self.op("resume", name)
+
+    def drop_now(self, name):
+        if not self.stuck:
+            del self.oids[name], self.dbs[name]
+
+    def pause(self):
+        pass
+
     # templates
     def make_base(self, name):
         self.op("make_base", name)
+        self.create(name, "seed")
         n = TARGET_COUNT[self.profile]
         self.dbs[name] = {}
         for i in range(n + 3):
             row = wc.model_alert(i, 1, 1_764_000_000_000)
-            row.update(resource=f"r{i}", environment="P", service=["w"], text="t", timeout=86400)
+            row.update(resource=f"r{i}", environment="P", service=["w"], text="t", timeout=86400,
+                       attributes={"ip": "i"})
             self.dbs[name][row["id"]] = row
         # The newest history of all is a target's, and not the first one's.
         self.dbs[name]["a7"]["history"] = wc.model_alert(7, 1, 1_764_000_090_000)["history"]
@@ -928,18 +1057,22 @@ class FakeOps:
 
     def target_rows(self, name, ids):
         self.op("target_rows", name)
-        return [copy.deepcopy(self.dbs[name][i]) for i in ids]
+        return [self.project(self.dbs[name][i], wc.TARGET_FIELDS) for i in ids]
 
     def make_copy(self, name, template):
         self.op("make_copy", name, template["name"])
-        assert template["name"] in self.frozen and name not in self.dbs, (name, self.dbs.keys())
-        self.dbs[name] = copy.deepcopy(self.dbs[template["name"]])
-        self.held.discard(name)
+        assert template["name"] in self.frozen, (name, self.frozen)
+        self.create(name, template["name"])
+        self.release(name)
         self.upd = self.pending = 0  # a new database has its own counters
 
     def rows(self, name, ids):
         self.op("rows", name)
-        out = [copy.deepcopy(self.dbs[name].get(i, {"id": None})) for i in ids]
+        n = [c[0] for c in self.calls].count("rows")
+        for when, f in self.spoil.get("db", ()):  # a change in the database itself, before the n-th reading
+            if when == n:
+                f(self.dbs[name])
+        out = [self.project(self.dbs[name].get(i, {}), wc.ROW_FIELDS) for i in ids]
         for f in self.spoil.get("rows", ()):
             f(self, out)
         return out
@@ -999,7 +1132,8 @@ class FakeOps:
             seen = self.upd
         return {"upd": seen + self.spoil.get("upd", 0) * (self.upd > 0), "hot": seen // 2, "ins": 0, "del": 0,
                 "db_reset": None, "autovacuum": 0, "autoanalyze": self.upd // 10, "toast_autovacuum": 0,
-                "maintenance_running": 0}
+                "maintenance_running": 0, "mod_since_analyze": seen, "analyze_above": 10050.0, "dead_estimate": 0,
+                "vacuum_above": 20050.0}
 
     def run_writers(self, plans, tag, boundaries):
         self.op("run_writers", tag)
@@ -1028,9 +1162,13 @@ class FakeOps:
                 {"mark": dict(mark, lsn="0/1001", lsn_bytes=4097), "server_cpu_s": 5.0, "postgres_cpu_s": 3.0}]
         return results, pair if boundaries else None
 
-    def fpi(self, a, b):
-        self.op("fpi")
-        return self.spoil.get("fpi", {"flushed": True, "images": 10, "bytes": 1000})
+    def flushed(self, end):
+        self.op("flushed", end)
+        return self.spoil.get("flushed", True)
+
+    def scan(self, start, end):
+        self.op("scan", start, end)
+        return self.spoil.get("fpi", {"images": 10, "bytes": 1000, "alerts_heap_images": 4, "toast_images": 1})
 
     def uncertified(self):
         self.op("uncertified")
@@ -1046,14 +1184,15 @@ class FakeOps:
         r = self.dbs[name][ident]
         return {"group": "g", "correlate": [], "origin": "o", "type": "t", "create_time": "c", "customer": None,
                 "previous_severity": "p", "trend_indication": "n", "receive_time": "x", "update_time": "u",
-                "raw_data": None, "repeat": r.get("repeat", False), "tags": ["a"], "attributes": {"ip": "i"},
+                "raw_data": None, "repeat": r.get("repeat", False), "tags": ["a"], "attributes": r["attributes"],
                 "last_receive_time": r.get("lrt", "2025-01-01T00:00:00"),
                 **{f: r[f] for f in ("id", "resource", "event", "environment", "severity", "status", "service",
                                      "value", "text", "timeout", "duplicate_count", "last_receive_id", "history")}}
 
     def external(self, targets, name):
         self.op("external", name)
-        return 0.0, 1
+        depths = [len(self.dbs[name][t["id"]]["history"]) for t in targets]
+        return {"rows": len(depths), "external": 0, "size": 1, "depth": {"min": min(depths), "max": max(depths)}}
 
     def write_one(self, name, ident, value, ms, uid):
         row = self.dbs[name][ident]
@@ -1088,23 +1227,31 @@ class FakeOps:
 
     def hold(self, name):
         self.op("hold", name)
-        self.held.add(name)
+        return super().hold(name)
 
     def wait_empty(self, name):
         self.op("wait_empty", name)
-        assert name in self.held
-        return self.spoil.get("wait_empty")
+        assert name in self.held or not self.ours(name)
+        return self.spoil.get("wait_empty") or super().wait_empty(name)
 
     def drop(self, name):
         self.op("drop", name)
-        if name not in self.held:
-            return f"{name} is not held"
-        if not self.stuck:
-            self.dbs.pop(name, None)
+        return super().drop(name)
 
     def gone(self, name):
         self.op("gone", name)
-        return f"{name} still exists" if name in self.dbs else None
+        return super().gone(name)
+
+    # the stage
+    def environment(self):
+        return {}
+
+    def close(self):
+        self.swept = self.sweep()
+        return self.swept
+
+    def disk_peaks(self):
+        return {}
 
 
 def full_cell(**change):
@@ -1117,7 +1264,7 @@ def full_cell(**change):
          "boundaries": [{"done_before_start": True, "server_cpu_s": 1.0, "postgres_cpu_s": 2.0,
                          "mark": {"lsn_bytes": 1000}},
                         {"server_cpu_s": 9.0, "postgres_cpu_s": 4.0, "mark": {"lsn_bytes": 8001000}}],
-         "fpi": {"flushed": True, "images": 400, "bytes": 8000}, "teardown": []}
+         "fpi": {"complete": True, "images": 400, "bytes": 8000}, "teardown": []}
     c = copy.deepcopy(c)
     for path, v in change.items():
         at, keys = c, path.split("__")
@@ -1211,14 +1358,22 @@ def self_test():
 
     sample = {"autovacuum": 0, "autoanalyze": 1, "toast_autovacuum": 0, "maintenance_running": 0}
     mark = {"redo_lsn": "0/1", "checkpoints": 4}
-    assert flags_of(sample, sample, (mark, mark)) == []
-    assert flags_of(sample, sample, (mark, dict(mark, checkpoints=5))) == ["checkpoint"]
-    assert flags_of(sample, sample, (mark, dict(mark, redo_lsn="0/2"))) == ["checkpoint"]
+    sample.update(mod_since_analyze=10050, analyze_above=10050.0, dead_estimate=20050, vacuum_above=20050.0)
+    assert flags_of([], (mark, mark)) == [] == flags_of([], None) and flags_of(["x"], (mark, mark)) == ["x"]
+    assert flags_of(["x"], (mark, dict(mark, checkpoints=5))) == ["checkpoint", "x"]
+    assert flags_of([], (mark, dict(mark, redo_lsn="0/2"))) == ["checkpoint"]
     for f in ("autovacuum", "autoanalyze", "toast_autovacuum"):
-        assert flags_of(sample, dict(sample, **{f: 9}), (mark, mark)) == [f]
+        assert maintenance_of(sample, dict(sample, **{f: 9}))["observed"] == [f]
     for pair in ((dict(sample, maintenance_running=1), sample), (sample, dict(sample, maintenance_running=1))):
-        assert flags_of(*pair, None) == ["maintenance running"]
-    assert flags_of(None, None, None) == []
+        assert maintenance_of(*pair)["observed"] == ["maintenance running"]
+    # Observed and estimated are apart: many changes are no maintenance, and a run is no estimate.
+    still = maintenance_of(sample, sample)
+    assert still["observed"] == [] == still["estimated_eligible"] and len(still["raw"]) == 2
+    assert still["raw"][0] == sample and sorted(still["raw"][1]) == sorted(sample)
+    more = maintenance_of(sample, dict(sample, mod_since_analyze=10051))
+    assert (more["observed"], more["estimated_eligible"]) == ([], ["autoanalyze"])
+    more = maintenance_of(dict(sample, mod_since_analyze=99999), dict(sample, dead_estimate=20051, autoanalyze=2))
+    assert (more["observed"], more["estimated_eligible"]) == (["autoanalyze"], ["autovacuum"])
 
     # Pages.
     page = {"1": {"items": 5, "free": 10}, "2": {"items": 6, "free": 20}}
@@ -1281,8 +1436,8 @@ def self_test():
                  "cluster_wal_insert_bytes_per_write": 2000.0, "fpi_per_write": 0.1, "fpi_bytes_per_write": 2.0,
                  "alerts_row_updates_per_write": 3.0, "alerts_hot_share": 0.75}, f
     # A figure whose interval is not established is absent.
-    for change, absent in (({"fpi": None}, "fpi_per_write"), ({"fpi": {"flushed": False}}, "fpi_per_write"),
-                           ({"fpi": {"flushed": None, "images": 1, "bytes": 1}}, "fpi_per_write"),
+    for change, absent in (({"fpi": None}, "fpi_per_write"), ({"fpi": {"complete": False}}, "fpi_per_write"),
+                           ({"fpi": {"complete": None, "images": 1, "bytes": 1}}, "fpi_per_write"),
                            ({"boundaries__0__done_before_start": False}, "server_cpu_ms_per_write"),
                            ({"boundaries__0__done_before_start": False}, "cluster_wal_insert_bytes_per_write"),
                            ({"settled__before_problems": ["x"]}, "alerts_hot_share"),
@@ -1300,7 +1455,8 @@ def self_test():
     assert record["ok"] and len(record["cells"]) == 5, [(c["name"], c["problems"]) for c in record["cells"]]
     assert all("sizes" not in c and "fpi" not in c and "settled" not in c for c in record["cells"])
     assert all(not c["scored"] for c in record["cells"]) and record["growth"]["problems"] == []
-    assert sum(1 for c in ops.calls if c[0] == "counters") == 0 and ("sleep", SETTLE_S) not in ops.calls
+    assert not [c for c in ops.calls if c[0] in ("counters", "sizes", "flushed", "scan")]
+    assert ("sleep", SETTLE_S) not in ops.calls
     assert "Plumbing, not a result" in "\n".join(summary(record)) and " 0/1 " in "\n".join(summary(record))
     # One writable copy at a time, and the hold is released only by the next copy.
     names = [c for c in ops.calls if c[0] in ("make_copy", "hold", "wait_empty", "drop", "gone")
@@ -1383,7 +1539,7 @@ def self_test():
         if name.startswith("FT"):
             assert between[-1] == "checkpoint" and "blocks" in between
         after = [c for c in tail[second + 1:] if c != "sleep"]
-        assert after[:3] == ["counters", "fpi", "uncertified"], after[:5]
+        assert after[:4] == ["counters", "flushed", "scan", "uncertified"], after[:5]
     # A late counter is waited for; a counter that stays late leaves the cell unscored.
     ops, templates = full()
     ops.late = 4
@@ -1430,15 +1586,33 @@ def self_test():
     spoiled("C1-c8-fresh-r0", "fresh", "duplicate_count", rows=once(
         2, lambda r: r[3].update(duplicate_count=99)))
     spoiled("C1-c8-fresh-r0", "fresh", "distinct alerts in the database", rows=once(3, lambda r: r.pop()))
-    spoiled("FT-c8-fresh-r0", "fresh", "changed a target", rows=once(2, lambda r: r[2].update(text="z")))
-    spoiled("A1-c8-aged1-r0", "aged1", "a target that A1 does not write changed", rows=once(
-        3, lambda r: r[5].update(text="z")))
-    spoiled("A1-c8-aged1-r0", "aged1", "a target that A1 does not write changed", rows=once(
-        1, lambda r: r[5].update(text="z")))
+    # A column that no reading has by name is changed in the database itself,
+    # in a target that the cell does not write: A1's others and FT's targets.
+    def metadata(ident):
+        return lambda rows: rows[ident].update(attributes={"ip": "other"})
+    spoiled("FT-c8-fresh-r0", "fresh", "the reads changed a target", db=[(2, metadata("a2"))])
+    for n in (2, 3):
+        spoiled("A1-c8-aged1-r0", "aged1", "a target that A1 does not write changed", db=[(n, metadata("a5"))])
+        spoiled("A1-c8-aged1-r0", "aged1", "a row that the cell does not write changed", db=[(n, metadata("a5"))])
+    spoiled("A1-c8-aged1-r0", "aged1", "a row that the cell does not write changed", db=[(3, metadata("a17"))])
+    # The digest alone: every row but the one that A1 writes is in it.
+    ops = FakeOps()
+    fresh = build_fresh(ops, "tiny")
+    aged = build_aged(ops, "aged1", fresh, 1, "tiny")
+    asked = []
+    real_untouched = ops.untouched
+    ops.untouched = lambda name, ids: asked.append(list(ids)) or real_untouched(name, ids)
+    for name_, t in (("A1-c8-aged1-r0", aged), ("B-c8-aged1-r0", aged), ("FT-c8-fresh-r0", fresh)):
+        run_cell(ops, [c for c in cell_set("tiny") if c["name"] == name_][0], t)
+    assert [len(i) for i in asked] == [1, 1, 16, 16, 16, 16] and asked[0] == ["a0"]
+    # A reading has the live query's columns, and one row's digest is of all of it.
+    got = ops.target_rows("fresh", ["a1"])[0]
+    assert sorted(got) == sorted(wc.TARGET_FIELDS) and "attributes" not in got
+    assert sorted(ops.rows("fresh", ["a1"])[0]) == sorted(wc.ROW_FIELDS)
 
     def digest_late(ops, rows):
         ops.spoil["digest"] = "changed"
-    spoiled("B-c8-aged1-r0", "aged1", "a row that is not a target changed", rows=[digest_late])
+    spoiled("B-c8-aged1-r0", "aged1", "a row that the cell does not write changed", rows=[digest_late])
 
     def more_late(ops, rows):
         ops.spoil["alerts"] = 1
@@ -1614,6 +1788,10 @@ def self_test():
                     done = [c[0] for c in ops.calls if c[0] in steps]
                     assert done == steps, (op, k, done)
                     assert (overrun is not None) == (error is Overrun), (op, k, error)
+                    if op in ("flushed", "scan") and error is RuntimeError:  # the one figure is withheld
+                        assert cell["scored"] and "fpi_per_write" not in cell["figures"], (op, k)
+                        assert cell["fpi"]["withheld"] == f"{op} failed" and cell["teardown"] == []
+                        continue
                     assert not cell["scored"] and (cell["problems"] or cell["teardown"]), (op, k)
                     if op not in steps:
                         assert "cell" not in ops.dbs and ops.server is None and cell["teardown"] == [], (op, k)
@@ -1657,7 +1835,7 @@ def self_test():
                 raise AssertionError("went on")
             except error:
                 assert "aged1" not in ops.dbs and ops.server is None, fail
-                assert "aged1" in ops.held and [c[0] for c in ops.calls][-1] == "gone", fail
+                assert ("aged1" in ops.held) == (fail[0] != "make_copy") and ops.calls[-1][0] == "gone", fail
     ops = FakeOps()
     fresh = build_fresh(ops, "tiny")
     ops.fail, ops.spoil["wait_empty"] = ("run_writers", 1), "a backend is left"
@@ -1678,7 +1856,7 @@ def self_test():
     ops.make_base("fresh")
     for ids, words in ((["a0"] * 16, "distinct"), ([f"a{i}" for i in range(15)], "15 distinct")):
         try:
-            freeze(ops, "fresh", ids, {}, "tiny", None)
+            freeze(ops, "fresh", ids, {}, "tiny", None, 1)
             raise AssertionError("went on")
         except SuiteStop as e:
             assert words in str(e), e
@@ -1974,12 +2152,313 @@ def self_test():
     assert sorted(record["sizes"]) == list(range(1, 101))
     record.update(agreed="c", cleanup=[])
     assert read_pilot(json.loads(json.dumps(record)), "c") == 50
+    assert len(record["targets_sha256"]) == 64
+    with_problem, keep_growth = {"stage": "pilot"}, globals()["compare_growth"]
+    globals()["compare_growth"] = lambda *a: {"problems": ["x"], "fractions": record["fractions"], "sizes": {}}
+    try:
+        stage_pilot(FakeOps("full"), with_problem, lambda r: None)
+    finally:
+        globals()["compare_growth"] = keep_growth
+    assert with_problem["ok"] is False and "mid" not in with_problem
     # What the pilot sends and grows.
     assert sum(1 for c in ops.calls if c[0] == "one_write") == 98
     assert sum(1 for c in ops.calls if c[0] == "grow") == 99
     grows = [c[0] for c in ops.calls if c[0] in ("grow", "vacuum") and c[1] == "sql"]
     assert grows == (["grow"] * 10 + ["vacuum"]) * 9 + ["grow"] * 9, grows
+    self_test_ownership()
+    self_test_depth()
+    self_test_tables()
+    self_test_command_line()
     print("write_suite self-test: passed")
+
+
+def refused(call, *errors):
+    try:
+        call()
+    except errors as e:
+        return str(e)
+    raise AssertionError("not refused")
+
+
+def foreign(ops, name):
+    """Another session's database with one of the stage's names."""
+    ops.oids[name], ops.dbs[name] = 77, {"theirs": {"id": "theirs"}}
+
+
+def kept(ops, name):
+    """It is as it was, and nothing was told to its pool or its sessions."""
+    return ops.oids.get(name) == 77 and ops.dbs.get(name) == {"theirs": {"id": "theirs"}}
+
+
+def self_test_ownership():
+    def start():
+        ops = FakeOps()
+        fresh = build_fresh(ops, "tiny")
+        return ops, {"fresh": fresh, "aged1": build_aged(ops, "aged1", fresh, 1, "tiny")}
+    specs = {c["name"]: c for c in cell_set("tiny")}
+    # A cell's name that is taken: at the first cell, and after a cell of this
+    # stage whose hold on the name is still there. It survives; no cell follows.
+    for first in (True, False):
+        ops, templates = start()
+        if not first:
+            assert run_cell(ops, specs["B-c8-aged1-r0"], templates["aged1"])[0]["teardown"] == [] and "cell" in ops.held
+        foreign(ops, "cell")
+        touched = []
+        for step in ("kill_pool", "drop_now", "creating", "resume_pool"):
+            real = getattr(ops, step)
+            setattr(ops, step, lambda name, *a, f=real, s=step, **k: touched.append((s, name)) or f(name, *a, **k))
+        saved = []
+        told = refused(lambda: run_cells(ops, cell_set("tiny"), templates, lambda c: saved.append(c[-1])), SuiteStop)
+        assert "not of this stage" in told and "cell still exists" in told and len(saved) == 1, told
+        assert "exists already" in saved[0]["problems"][0] and not saved[0]["scored"]
+        # The stage's own earlier CREATE of the name may be asked about; nothing else is done.
+        assert kept(ops, "cell") and {t for t in touched if t[1] == "cell"} <= {("creating", "cell")}, touched
+        told = ops.close()
+        assert kept(ops, "cell") and set(ops.oids) == {"cell"} and len(told) == (0 if first else 2), told
+        assert not [t for t in touched if t[1] == "cell" and t[0] != "creating"]
+    # A scratch name, an aged template's name, the first template's name.
+    for name, call in (("sql", lambda ops, t: compare_growth(ops, t["fresh"], 3)),
+                       ("real", lambda ops, t: compare_growth(ops, t["fresh"], 3)),
+                       ("sql", lambda ops, t: external_frozen(ops, t["fresh"])),
+                       ("agedm", lambda ops, t: build_aged(ops, "agedm", t["fresh"], 4, "tiny"))):
+        ops, templates = start()
+        foreign(ops, name)
+        told = refused(lambda: call(ops, templates), SuiteStop)
+        assert "exists already" in told and "not of this stage" in told and "still exists" in told, told
+        assert kept(ops, name) and name not in ops.held and ops.server is None, name
+        assert ops.close() == [] and set(ops.oids) == {name} and kept(ops, name)
+    ops = FakeOps()
+    foreign(ops, "fresh")
+    assert "exists already" in refused(lambda: build_fresh(ops, "tiny"), RuntimeError)
+    assert ops.close() == [] and kept(ops, "fresh") and ops.held == set()
+    # A CREATE of this stage that outlives its psql, for a cell, a scratch
+    # copy and a template: it is ended, or its database is dropped.
+    for how in ("ends", "commits"):
+        for name, call in (("cell", lambda ops, t: run_cells(ops, cell_set("tiny"), t, lambda c: None)),
+                           ("sql", lambda ops, t: compare_growth(ops, t["fresh"], 3)),
+                           ("agedm", lambda ops, t: build_aged(ops, "agedm", t["fresh"], 4, "tiny"))):
+            ops, templates = start()
+            ops.spoil["create"] = (name, how)
+            refused(lambda: call(ops, templates), Overrun)
+            assert name not in ops.oids and not ops.unfinished and name in ops.held, (how, name)
+            assert ops.close() == [] and ops.oids == {}
+        ops = FakeOps()
+        ops.spoil["create"] = ("fresh", how)  # here the sweep alone does it
+        refused(lambda: build_fresh(ops, "tiny"), Overrun)
+        assert ops.unfinished and ops.close() == [] and ops.oids == {} and not ops.unfinished
+
+
+def self_test_depth():
+    # One target that is not the first is one entry short, before the aging
+    # and after it: the template is not frozen, at the middle depth and at 100.
+    def short(name, at, ident="a5"):
+        ops = FakeOps()
+        fresh = build_fresh(ops, "tiny")
+        real, seen = getattr(ops, at), []
+
+        def spoiled(*args):
+            if args[0] == name:
+                seen.append(1)
+                if len(seen) == 1:
+                    ops.dbs[name][ident]["history"].pop()
+            return real(*args)
+        setattr(ops, at, spoiled)
+        return ops, fresh
+    for name, depth in (("agedm", 23), ("aged100", 100)):
+        for at in ("target_rows", "vacuum"):  # vacuum(): after the aging, before the freeze
+            ops, fresh = short(name, at)
+            told = refused(lambda: build_aged(ops, name, fresh, depth, "tiny"), SuiteStop)
+            assert f"1 of 16 targets do not have {depth} history entries: a5 has {depth - 1}" in told, (at, told)
+            assert name not in ops.frozen and name not in ops.oids
+    ops = FakeOps()
+    real_rows = ops.target_rows
+    ops.target_rows = lambda name, ids: [dict(x, history=x["history"] * 2) if x["id"] == "a9" else x
+                                         for x in real_rows(name, ids)]
+    assert "do not have 1 history entries: a9 has 2" in refused(lambda: build_fresh(ops, "tiny"), SuiteStop)
+    # The template was whole and the copy is not: the cell is not scored and
+    # writes nothing, in a cell that writes the target and in one that does not.
+    for name in ("C1-c8-fresh-r0", "A1-c8-aged1-r0", "FT-c8-fresh-r0"):
+        ops = FakeOps()
+        fresh = build_fresh(ops, "tiny")
+        templates = {"fresh": fresh, "aged1": build_aged(ops, "aged1", fresh, 1, "tiny")}
+        spec = [c for c in cell_set("tiny") if c["name"] == name][0]
+        ops.calls = []
+        ops.spoil["db"] = [(1, lambda rows: rows["a5"]["history"].append(dict(rows["a5"]["history"][0])))]
+        cell, _ = run_cell(ops, spec, templates[spec["template"]])
+        assert any("do not have 1 history entries: a5 has 2" in m for m in cell["problems"]), cell["problems"]
+        assert not cell["scored"] and not [c for c in ops.calls if c[0] in ("run_writers", "warm_reads")]
+    # The fraction of a depth that the targets do not have is no fraction.
+    for k, at in ((1, 0), (2, 1), (3, 2)):  # before any growth, and after each statement
+        ops = FakeOps()
+        fresh = build_fresh(ops, "tiny")
+        real_external, calls = ops.external, []
+
+        def one_short(targets, name):
+            calls.append(1)
+            if len(calls) == k:
+                ops.dbs[name]["a5"]["history"].pop()
+            return real_external(targets, name)
+        ops.external = one_short
+        told = refused(lambda: compare_growth(ops, fresh, 3), ValueError)
+        assert f"the targets have {k - 1} to {k} history entries, {k} expected" in told, told
+        assert at + 1 == k and "sql" not in ops.oids
+    ops = FakeOps()
+    fresh = build_fresh(ops, "tiny")
+    real_external = ops.external
+    seen = []
+    ops.external = lambda targets, name: seen.append(1) or dict(
+        real_external(targets, name), **({"depth": {"min": 4, "max": 5}} if len(seen) == 4 else {}))
+    assert "4 to 5" in refused(lambda: compare_growth(ops, fresh, 3, 5), ValueError)  # also_size
+    for change, words in (({"rows": 15}, "15 of 16 targets"), ({"depth": {"min": 1, "max": 2}}, "1 to 2"),
+                          ({"depth": {"min": 2, "max": 2}}, "2 to 2"), ({"depth": {"min": 0, "max": 1}}, "0 to 1")):
+        ops = FakeOps()
+        fresh = build_fresh(ops, "tiny")
+        ops.external = lambda targets, name, f=ops.external: dict(f(targets, name), **change)
+        assert words in refused(lambda: external_frozen(ops, fresh), ValueError), change
+
+
+def self_test_tables():
+    def rep(n, **change):
+        flags, before = change.pop("flags", []), change.pop("observed_before", [])
+        eligible = change.pop("eligible", [])
+        c = full_cell(**{"fpi__images": 400 * (n + 1), **change})
+        c.update(rep=n, template="aged1", name=f"C1-c8-aged1-r{n}", flags=flags,
+                 timing={"per_s": 100.0 + n, "p50_ms": 1.0, "p99_ms": 2.0}, scored=True,
+                 maintenance={"before": {"observed": before}, "measured": {"estimated_eligible": eligible}})
+        c["figures"] = figures(c)
+        return c
+
+    def table(*cells):
+        return "\n".join(summary({"stage": "cells", "cells": list(cells)}))
+    whole = table(rep(0), rep(1), rep(2))
+    assert "| 3/3 |" in whole and "| 0.100 / 0.200 / 0.300 (3 of 3) | - |" in whole and "WITHHELD" not in whole
+    assert "r0" not in whole and "first write per target after read preparation" in whole
+    no = {"complete": False, "withheld": "the end 0/9 is not on disk yet (False)"}
+    part = table(rep(0, fpi=no), rep(1), rep(2, fpi=no))
+    assert "| 3/3 |" in part and "| 0.200 / 0.200 / 0.200 (1 of 3; withheld: r0, r2) | - |" in part, part
+    assert "PAGE IMAGES WITHHELD C1-c8-aged1-r0: the end 0/9" in part and "WITHHELD C1-c8-aged1-r1" not in part
+    none = table(rep(0, fpi=no), rep(1, fpi=None), rep(2, fpi=no))
+    assert "| - (0 of 3; withheld: r0, r1, r2) |" in none and "WITHHELD C1-c8-aged1-r1: None" in none
+    # An unscored repetition is neither valid nor withheld: it is not in the denominator.
+    bad = rep(1)
+    bad.update(scored=False, unscored_because=["x"])
+    two = table(rep(0, fpi=no), bad, rep(2))
+    assert "| 2/3 |" in two and "(1 of 2; withheld: r0)" in two and "NOT SCORED C1-c8-aged1-r1" in two
+    assert covered([], "fpi_per_write") == "-" == covered([], "alerts_hot_share")
+    other = [rep(0), rep(1)]
+    del other[1]["figures"]["alerts_hot_share"]
+    assert covered(other, "alerts_hot_share") == "0.750 / 0.750 / 0.750 (1 of 2; withheld: r1)"
+    # Maintenance: what was observed, by repetition and with each one's values, and the estimate apart from it.
+    seen = table(rep(0), rep(1, flags=["autoanalyze"], eligible=["autoanalyze"], fpi=no), rep(2))
+    assert "| r1: autoanalyze |" in seen and "a group in which" not in whole
+    assert "*eligible* is an estimate" in seen and "| observed, measured |" in seen
+    lines = [m for m in seen.split("\n") if m.startswith("| C1 | 8 | aged1 | r")]
+    assert len(lines) == 3 and lines[0].endswith("| 0.100 | - | - | - |"), lines
+    assert lines[1].endswith("| withheld | autoanalyze | - | autoanalyze |") and "| 101.000 |" in lines[1]
+    before = table(rep(0, observed_before=["autovacuum"]), rep(1))
+    lines = [m for m in before.split("\n") if m.startswith("| C1 | 8 | aged1 | r")]
+    assert len(lines) == 2 and lines[0].endswith("| - | autovacuum | - |") and lines[1].endswith("| - | - | - |")
+    # Eligible alone is no flag and no reason for the second table.
+    assert "Each repetition" not in table(rep(0, eligible=["autoanalyze"]))
+
+
+def self_test_command_line():
+    """main() with a model in place of write_ops: what reaches the stage, and
+    what is refused before it does."""
+    import tempfile
+    made = []
+
+    class Live:
+        head, changed = "abc", ""
+
+        @classmethod
+        def checkout(cls):
+            return cls.head, cls.changed
+
+        @staticmethod
+        def LiveOps(out, profile, rows):
+            made.append(FakeOps(profile))
+            assert Path(out).is_dir() and rows == ROWS[profile]
+            return made[-1]
+
+        @staticmethod
+        def kill_children():
+            return []
+
+        @staticmethod
+        def kill_and_exit():
+            raise AssertionError("the cleanup did not end")
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        pilot = folder / "pilot" / "pilot.json"
+
+        def run(name, *args, agreed="abc"):
+            made.clear()
+            status = main([str(folder / name), "--agreed", agreed, *args], Live)
+            assert len(made) == 1 and made[0].swept == [] and made[0].oids == {}
+            return status, json.loads((folder / name / "results.json").read_text())
+
+        def no(name, *args, agreed="abc"):
+            made.clear()
+            told = refused(lambda: main([str(folder / name), "--agreed", agreed, *args], Live), SystemExit)
+            assert not made and not (folder / name).exists(), args
+            return told
+        status, got = run("check", "--stage", "check")
+        assert status == 0 and got["ok"] and got["seed_requests"] == SEED_POSTS and len(got["cells"]) == 5
+        assert len(got["targets_sha256"]) == 64 and sum(got["requests"].values()) == 242
+        assert not (folder / "check" / "pilot.json").exists() and "pilot_sha256" not in got
+        # The round: the pilot's own file, as its stage wrote it, is the cells stage's input.
+        status, got = run("pilot", "--stage", "pilot")
+        assert status == 0 and got["mid"]["depth"] == 50 and json.loads(pilot.read_text())["cleanup"] == []
+        name = "Cm-c8-agedm-r1"
+        status, got = run("cells", "--stage", "cells", "--pilot", str(pilot), "--cells", name)
+        assert status == 0 and got["ok"] and got["planned_cells"] == [name] and got["mid_depth"] == 50
+        assert got["pilot_sha256"] == hashlib.sha256(pilot.read_bytes()).hexdigest()
+        assert {k: v["depth"] for k, v in got["templates"].items()} == {"fresh": 1, "agedm": 50}
+        assert len({v["targets_sha256"] for v in got["templates"].values()}) == 1
+        assert name.split("-")[0] + " | 8 | agedm | 1/1" in (folder / "cells" / "summary.md").read_text()
+        # Another commit's pilot, also when this run is of the checked-out one.
+        told = no("x1", "--stage", "cells", "--pilot", str(pilot), agreed="abd")
+        assert "the pilot is of 'abc' and this run of 'abd'" in told
+        Live.head = "abd"
+        assert "the pilot is of" in no("x2", "--stage", "cells", "--pilot", str(pilot), agreed="abd")
+        assert "is not the agreed one" in no("x3", "--stage", "cells", "--pilot", str(pilot))
+        Live.head, Live.changed = "abc", " M scripts/bench/write_ops.py"
+        assert "not the commit" in no("x4", "--stage", "check")
+        Live.changed = ""
+        assert "is not the agreed one" in no("x5", "--stage", "check", agreed="abd")
+        (folder / "half.json").write_text(json.dumps(dict(json.loads(pilot.read_text()), ok=False)))
+        assert "complete pilot" in no("x6", "--stage", "cells", "--pilot", str(folder / "half.json"))
+        for args in (("--stage", "cells"), ("--stage", "pilot", "--pilot", str(pilot)),
+                     ("--stage", "check", "--cells", name), ("--stage", "check", "--cells", "")):
+            assert "--pilot goes with stage cells" in no("x7", *args), args
+        for cells in ("", "X", f"{name},{name}"):
+            assert "no such cell" in no("x8", "--stage", "cells", "--pilot", str(pilot), "--cells", cells), cells
+        # Without a stand-in the live half is write_ops itself, asked under that name.
+        before = sys.modules.get("write_ops")
+        sys.modules["write_ops"] = Live
+        try:
+            made.clear()
+            assert main([str(folder / "own"), "--stage", "check", "--agreed", "abc"]) == 0 and len(made) == 1
+        finally:
+            del sys.modules["write_ops"]
+            if before is not None:
+                sys.modules["write_ops"] = before
+        # An output folder that is there already is not used again.
+        refused(lambda: main([str(folder / "check"), "--agreed", "abc", "--stage", "check"], Live), FileExistsError)
+        # A stage that fails says so in its status and in its record, and is swept.
+        real = Live.LiveOps
+
+        def failing(out, profile, rows):
+            ops = real(out, profile, rows)
+            ops.fail = ("checkpoint", 1)
+            return ops
+        Live.LiveOps = staticmethod(failing)
+        status, got = run("failed", "--stage", "check")
+        assert status == 1 and got["ok"] is False and any("checkpoint failed" in m for m in got["cells"][0]["problems"])
+    # The seed's own requests are bench_compare's constant.
+    source = (Path(__file__).resolve().parent / "bench_compare.py").read_text()
+    assert f"\nSEED_ALERTS = {SEED_POSTS}\n" in source and "for i in range(SEED_ALERTS):" in source
 
 
 class FakeFail:
@@ -1998,8 +2477,10 @@ class FakeFail:
         return getattr(self.ops, name)
 
 
-def main():
-    if sys.argv[1:] == ["--self-test"]:
+def main(argv=None, live=None):
+    """`live`: what stands in for write_ops (the self-test's model)."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--self-test"]:
         self_test()
         return 0
     p = argparse.ArgumentParser(description="write case W1", allow_abbrev=False)
@@ -2008,19 +2489,24 @@ def main():
     p.add_argument("--agreed", required=True, help="the full commit that was agreed for this run")
     p.add_argument("--pilot", help="stage cells: the pilot's pilot.json")
     p.add_argument("--cells", help="stage cells: names, comma-separated (default: all 30)")
-    a = p.parse_args()
-    if (a.stage == "cells") != bool(a.pilot) or (a.cells and a.stage != "cells"):
+    a = p.parse_args(argv)
+    if (a.stage == "cells") != bool(a.pilot) or (a.cells is not None and a.stage != "cells"):
         raise SystemExit("--pilot goes with stage cells, and only there; so does --cells")
-    mid = read_pilot(json.loads(Path(a.pilot).read_text())) if a.pilot else None
-    names = a.cells.split(",") if a.cells else None
-    if names:
+    mid, pilot = None, Path(a.pilot).read_bytes() if a.pilot else b""
+    if a.pilot:
+        mid = read_pilot(json.loads(pilot), a.agreed)
+    names = a.cells.split(",") if a.cells is not None else None
+    if names is not None:
         chosen(cell_set("full"), names)
-    import write_ops  # the only part that touches a server
-    check_agreed(a.agreed, *write_ops.checkout())
+    if live is None:
+        import write_ops as live  # the only part that touches a server
+    check_agreed(a.agreed, *live.checkout())
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
     profile = "tiny" if a.stage == "check" else "full"
     record = {"stage": a.stage, "agreed": a.agreed, "profile": profile, "cells": [], "ok": False}
+    if a.pilot:
+        record["pilot_sha256"] = hashlib.sha256(pilot).hexdigest()
 
     def save(r):
         (out / "results.json").write_text(json.dumps(r, indent=1, default=str))
@@ -2032,7 +2518,7 @@ def main():
             stage_pilot(ops, record, save)
         else:
             stage_cells(ops, record, save, mid, names)
-    status = run_stage(write_ops, out, profile, record, work, STAGE_LIMITS[a.stage])
+    status = run_stage(live, out, profile, record, work, STAGE_LIMITS[a.stage])
     save(record)
     if a.stage == "pilot":
         (out / "pilot.json").write_text(json.dumps(record, indent=1, default=str))
