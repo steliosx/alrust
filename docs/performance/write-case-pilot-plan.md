@@ -5,10 +5,90 @@ is approved; each needs Codex's agreement for that exact run. The index
 comparison (W2) is not part of this file. Times, sizes and thresholds below
 are the plan's own; where a figure is expected and not read, it says so.
 
-The sources are `scripts/bench/write_client.py` (one writer) and
-`scripts/bench/write_checks.py` (the pure checks and their self-test). The
-suite that builds the fixture and runs the cells is the next step; this file
-fixes what it must do.
+The sources are `scripts/bench/write_client.py` (one writer),
+`scripts/bench/write_checks.py` (the pure checks and their self-test),
+`scripts/bench/write_suite.py` (the order of work, the rules that score a
+cell, and a self-test on a model) and `scripts/bench/write_ops.py` (SQL,
+pgbouncer, Alerta and processes). **No line of `write_ops.py` has been
+executed against a server.** The model's self-test shows the order of work
+and the rules, and nothing about the SQL or the processes.
+
+## Stages and their limits
+
+Each stage is started by hand and refused without `--agreed` and the full
+checked-out commit, and with a changed file in the checkout's scripts,
+workflows or reference. No workflow starts any of them.
+
+- **check** (correctness only): 1,000 alerts, 16 targets, one repetition of
+  five cells (B and C1 and FT and A1 at c = 8, B at c = 1). It reads no
+  performance counter and has no settling wait, and it is never scored. Its
+  requests are a fixed list (`tiny_requests()`, 242 in all): 2 for the
+  growth to depth 3, 32 for the aging, and 48, 48, 32, 32 and 48 for B, C1
+  and FT at c = 8 (FT: 16 reads and 16 writes), B at c = 1, and A1 (8
+  clients, 2 and 4 requests each). Limit: 240 s, then 60 s for the cleanup; after that
+  every process that it started is killed. It verifies: the fixture and the
+  arm's index, the extensions, the target rules, the growth
+  statement against real requests, aging, every check of a phase and of the
+  rows, the untouched rows, FT's page check, and the copy's life from its
+  creation to the proof that it is gone. It does not verify the counters, the
+  settling, the WAL readings, depth 100 or the size. Its 16 targets are
+  another profile and never the 2,000 of the gate.
+- **pilot**: the middle depth (below), 2,000 targets of 100,000 alerts.
+  Limit 2,400 s, then 120 s.
+- **cells**: the 30 cells, or named ones. It needs the record of a complete
+  pilot of the same commit, and the middle depth is an input and never chosen
+  here. Limit 3,900 s, then
+  180 s. Whether 30 cells fit one job is not known; the names select a part.
+
+## The arm, the templates and one copy at a time
+
+- The arm is the control, `alerta-4x4-pgb-safe-idx-pgt`, and a full stage
+  needs 4 vCPUs. The index (FAST_INDEX) is made in the template "fresh"
+  before it is frozen, and every copy is checked for it.
+- Templates: "fresh" (depth 1), and the aged ones at depth 1, the middle
+  depth and 100, each a copy of "fresh". A template is closed when its pool
+  is held, no backend is on it, and it refuses connections. (An autovacuum
+  worker does not count as one here or below: CREATE and DROP DATABASE end
+  it themselves.) Every copy first
+  checks, from the maintenance database, that no backend is on the template.
+- The receive ids of the aging are the template's ledger, by the alert's own
+  id; every cell gets its own copy of it.
+- One writable copy exists at a time and always has the same name. At the
+  end of a cell, also after an error or at the limit: the writers are
+  stopped, then the server; pgbouncer's `KILL` is given for that database
+  alone; the maintenance database must show no backend on it; it is dropped,
+  and its absence is checked. The hold (`RESUME`) is released only when the
+  next copy of that name exists. If any step fails, no further cell starts.
+- Disk in use is recorded at each copy and each cell's end (the benchmark's
+  databases, the WAL, the file system), with the peak of each.
+
+## Counters: when a reading is complete
+
+The pool stays warm: nothing is killed between phases. After the aging, the
+phase before the measured one, and the measured rounds, the suite waits 11 s
+and then reads the cumulative statistics, each time in a new session, until
+the alerts table's row updates since the phase's start are exactly three
+times the accepted writes. Two equal readings are not an end: both can be
+stale. An idle backend is expected to have flushed after about 10 s; that is
+an opportunity and not an upper bound, so after 20 s without equality the
+cell is not scored. More updates than expected, an insert or a delete, a
+counter that falls, or a statistics reset ends the wait at once and the cell
+is not scored. If the phase before the measured one is not reconciled, the
+measured rounds are not run.
+
+The reconciliation covers the alerts table's row updates and HOT updates and
+nothing else. TOAST, the other tables, `pg_stat_wal`, `pg_stat_io` and dead
+rows are kept raw with their own read times and no figure is computed from
+them; dead rows are PostgreSQL's estimate. PostgreSQL 18 has no reset time
+for one table; a reset of one table's counters also sets the database's, and
+a fall of any counter is refused.
+
+CPU and the WAL insert position are read at the two boundaries of the
+measured rounds, before any observer: the first directly before the shared
+start (it must be complete before it, or the cell is not scored), the second
+directly after the last writer has ended. In the first the WAL position is
+read before the CPU, in the second after it, so the CPU interval holds
+neither reading. The WAL bytes are the cluster's.
 
 ## The question
 
@@ -29,8 +109,7 @@ settings.
   ctid (starting heap block).
 - The report gives the number of distinct starting heap blocks next to the
   target count (`start_blocks()`), because targets can share a page.
-- One more alert, not a target and not on a target's page, is the warm
-  identity (below). It is made before the template is frozen.
+- No other alert is made: the alerts of a copy are exactly the fixture's.
 
 ## Middle depth
 
@@ -49,7 +128,9 @@ arm. Two people must choose the same one:
   (`dedup_alert` and then, with the default plugins, `update_tags` and
   `update_attributes`; the add-on's default `safe` leaves these statements as
   they are), and no other. The templates of Cm and C100 are grown the same
-  way.
+  way. A `VACUUM alerts`
+  after every ten statements keeps the table's size in bounds; it changes no
+  row.
 - **Comparison with real requests.** The first target in the list is also
   grown to depth 99 by 98 real requests, one after the other, on a second
   scratch copy of the same template (so its row starts equal). The requests
@@ -97,7 +178,8 @@ arm. Two people must choose the same one:
 - **Fallback:** 50, fixed now, if there is no such crossing, and also if
   depth 1 is already at or above one half. A missing depth stops the choice
   (an error, never a guess). `pg_column_size` of the history is recorded at
-  the depths 1, the chosen one and 100.
+  every depth from 1 to 100 (depth 100 by one more growth statement, after
+  the comparison).
 
 ## Payload and cells
 
@@ -148,34 +230,55 @@ arm. Two people must choose the same one:
   those the number whose block changed, and `relpages`. No claim that a page
   has room is made from the construction alone.
 - **Per write, over the measured rounds only:** the server's CPU and
-  PostgreSQL's CPU (the postmaster's process tree) in ms, and WAL bytes
-  (`pg_stat_wal`, the cluster's). Beside them the time of the round and the
-  rate, p50 and p99 of a write, the full-page images, the buffer reads
-  (`pg_stat_io`), per table the updates, HOT updates and dead rows, and the
-  sizes of the table, TOAST and each index before and after.
-- **Flags:** a checkpoint inside the measured interval (requested or timed)
-  flags the cell, and so does an autovacuum or autoanalyze of `alerts` or of
-  its TOAST table in it. A flag is printed beside the number in every table
-  that shows it.
+  PostgreSQL's CPU (the postmaster's process tree) in ms, and WAL bytes (the
+  cluster's, by insert position, see "Counters"). Beside them the time of the
+  round and the rate, p50 and p99 of a write, the alerts table's updates and
+  HOT updates, and the sizes of the table, TOAST and each index before and
+  after. A figure whose interval is not established is absent.
+- **Full-page images:** counted in the WAL itself between the two insert
+  positions, for this database only (`pg_get_wal_block_info` of
+  `pg_walinspect`), because `pg_stat_wal` has no reading that is certain to
+  hold the measured rounds and only them. If the WAL cannot be read (a
+  segment that is gone, an end that is not yet flushed, no extension) the
+  figure is withheld with the reason.
+- **Flags:** a checkpoint that completed inside the measured interval, or
+  that the counters already show (requested or timed), flags the cell; one
+  that only began may be missed. So does an autovacuum or autoanalyze of `alerts` or of
+  its TOAST table between the two counter readings (wider than the interval).
+  A flag is printed beside the number in every table that shows it.
+- **An autoanalyze is expected in most cells** (arithmetic, not read): a new
+  copy starts with zero counters and 100,000 rows, so the threshold is 10,050
+  changed rows, which is 3,350 writes of three updates. Every cell but FT
+  passes it inside its measured rounds, and whether the launcher comes in
+  that minute is chance. Autovacuum is part of the control, so this file does
+  not turn it off; what to do about it is a question for the review.
 - Every repetition's values and the spread; a median is never given alone.
 
 ## First touch (FT)
 
 FT is a fresh copy of the template, 2,000 targets each written once with a
 changing value, no warm-up of a target, c = 8 and c = 1, scored on their own
-and not averaged with the other cells.
+and not averaged with the other cells. It measures the first write to each
+target after the stated read preparation: like every cell, its targets, their
+pages and every other row are read before the measured round, the same rows
+in the same order at the same point, so the table is in memory and only the
+first write is new.
 
-- **Warming without writing to a target.** The server's workers and the pool
-  are warmed by 400 requests (8 clients of 50) to the warm identity, before
-  the target pages are written. The warm-up is expected to change the warm
-  row's page only. That is not proved by the targets' ctid: a ctid stays the
-  same while a new version of another row lands on the target's page. So the
-  record has, before and after the warm-up, for every target's starting block
-  and for the warm row's block: the number of line pointers in use (from
-  `pageinspect`) and the free bytes. A change in a target's block makes the
-  cell unscored. The warm row's block is recorded and expected to change.
-- The counters of the cell are read after the warm-up and a CHECKPOINT, and
-  before the first target write.
+- **Warming without writing to `alerts`.** Before the measured round, 8
+  clients send 50 `GET /alerts/count` each. That warms the server's workers,
+  their connections and the pool, and it writes to the key and the metrics
+  tables only. (An earlier version sent 400 duplicates to one more alert, the
+  "warm identity". Its new row versions go to any page with room, so they
+  could land on a target's page, and on the small fixture almost always
+  would: the page check would then refuse a correct run. The duplicate path
+  itself is therefore not warmed: each backend's first write also loads that
+  path's catalog entries.) Every read must be answered 200, the alerts
+  table's counters must not move, every target's row and ctid must be the
+  same, and the line pointers in use and the free bytes (from `pageinspect`)
+  of every target's block must be the same before and after. Both readings of
+  the blocks are kept beside the results. A change makes the cell unscored.
+- The counters are reconciled after the reads; then comes a CHECKPOINT, then
+  the first boundary and the first write.
 - **What it reports.** One first write for each target. It does not follow
   that each page has one: the report says how many of the 2,000 targets share
   a starting block with another target, and how many targets the fullest
@@ -196,16 +299,25 @@ and not averaged with the other cells.
 The checks of plan, answers, history, row, ids, A1, middle depth and external
 storage are pure functions with a self-test that runs a model of Alerta's
 duplicate and a list of changed copies, each of which must be caught. The
-untouched-rows digest, the warm-up block check, the checkpoint and autovacuum
+untouched-rows digest, the page check before FT, the checkpoint and autovacuum
 flags, the page record and the comparison with real requests need the
-database and belong to the suite (not written yet).
+database and belong to the suite (`write_suite.py`, `write_ops.py`: written,
+not executed).
 
 - **Phase** (`phase_problems()`). Exactly one result for each planned writer;
   every target has exactly one writer (A1: every writer the one target
   alone); the base is later than the phase before. Each result has the
   planned number, start, base, rounds, number of targets, total and
-  phase-file digest, so a short report that agrees with itself, or one with
-  all its times moved, is caught. The writer was ready before the start.
+  phase-file digest, so a short report that agrees with itself, or one whose
+  planned `createTime` base is shifted, is caught. A uniform positive shift of
+  the observed request offsets is not detected. The writer was ready before
+  the start.
+- **Population** (`population_problems()`). Before the first write and after
+  the last one, the rows read from the database are the 2,000 distinct
+  intended alerts (one for A1), in their order. The number is a constant and
+  never the length of a query's result. The score takes no profile: a plan
+  that is not the full table's, another request total, another number of
+  alerts, or the 16 targets of the check stage is not scored.
 - **Answers.** Every request of a writer is 201, names its target's alert,
   has a lastReceiveId that is not the alert's own id, and the requests are
   exactly the planned sequence of target, round and createTime
@@ -246,7 +358,7 @@ database and belong to the suite (not written yet).
   duplicate_count sum, the ids' freshness and distinctness over both phases, the row's event and
   severity, and that its `last_receive_id` is one of the answers' ids.
 - **Untouched.** The alert count is unchanged and a digest of every row that
-  is not a target is unchanged, warm identity excluded (it is recorded).
+  is not a target is unchanged.
 - A checkpoint or an autovacuum in a measured interval flags the cell (above).
 
 ## Retention

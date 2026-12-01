@@ -99,13 +99,16 @@ jobs:
       - name: pgtune suite self-test (no server)
         timeout-minutes: 2
         run: python3 -I -B scripts/bench/pgtune_suite.py
-      # The write case W1 has no cell yet: only its pure checks and the
-      # client's own self-test run here (docs/performance/write-case-pilot-plan.md).
-      - name: Write case checks and client self-test (no Alerta; a stub server)
-        timeout-minutes: 2
+      # No workflow runs a cell of the write case W1: only its pure checks,
+      # the client's own self-test and the suite's order of work on a model
+      # run here (docs/performance/write-case-pilot-plan.md).
+      - name: Write case checks, client and suite self-tests (no Alerta, no PostgreSQL; a stub server)
+        timeout-minutes: 5
         run: |
           python3 -I -B scripts/bench/write_checks.py --self-test
           python3 -I -B scripts/bench/write_client.py --self-test
+          python3 -I -B scripts/bench/write_ops.py --self-test
+          python3 -I -B scripts/bench/write_suite.py --self-test
       # A suite without PostgreSQL 19 must not care about port 5433. Only
       # the regression check asks for this (input occupy_5433, quick compare):
       # no other run binds or looks at the port. The process holds the port

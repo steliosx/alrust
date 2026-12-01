@@ -184,30 +184,33 @@ def hot_row_problems(target, seed_row, row, answers, seen):
 # source of what a phase should have done: a result never tells its own size.
 
 CHANGING = {"A1": False, "B": False, "C1": True, "Cm": True, "C100": True, "FT": True}
-A1_ROUNDS = {False: 250, True: 500}  # per client, of one target: 2,000 and 4,000 in all
+TARGETS = 2000  # distinct alerts of every cell but A1; a constant, never the length of a query's result
+# Per client of A1, by profile, in the warm-up and measured. "full": 2,000
+# and 4,000 in all. "tiny" is the correctness check (16 targets), never scored.
+A1_ROUNDS = {"full": {False: 250, True: 500}, "tiny": {False: 2, True: 4}}
 
 
-def phase_rounds(case, clients, measured):
+def phase_rounds(case, clients, measured, profile="full"):
     """Rounds of one phase: the warm-up, or the measured one."""
     if case not in CHANGING or clients not in (1, 8) or (case == "A1" and clients != 8) or (
-            case == "FT" and not measured):
-        raise ValueError(f"no such phase: {case}, {clients} clients, measured {measured}")
+            case == "FT" and not measured) or profile not in A1_ROUNDS:
+        raise ValueError(f"no such phase: {case}, {clients} clients, measured {measured}, profile {profile}")
     if case == "A1":
-        return A1_ROUNDS[measured]
+        return A1_ROUNDS[profile][measured]
     return 2 if measured and clients == 8 and case != "FT" else 1
 
 
-def phase_plan(case, clients, measured, targets, base_ms, start_at):
+def phase_plan(case, clients, measured, targets, base_ms, start_at, profile="full"):
     """The assignment of every writer of one phase. `targets` are the cell's
     alerts in order, each {id, value (the stored newest), resource, event,
     environment, severity, service, text, timeout}: one for A1, which every
     writer writes, otherwise a multiple of the clients, split into equal
     runs in order. `phase` is the writer's phase file and `sha256` its
     bytes' digest."""
-    rounds = phase_rounds(case, clients, measured)
+    rounds = phase_rounds(case, clients, measured, profile)
     if (case == "A1") != (len(targets) == 1) or not targets or (case != "A1" and len(targets) % clients):
         raise ValueError(f"{case}: {len(targets)} targets for {clients} clients")
-    first = 0 if case == "FT" or not measured else phase_rounds(case, clients, False)
+    first = 0 if case == "FT" or not measured else phase_rounds(case, clients, False, profile)
     size = len(targets) // clients
     plans = []
     for w in range(clients):
@@ -218,10 +221,10 @@ def phase_plan(case, clients, measured, targets, base_ms, start_at):
         phase = json.dumps({"targets": [dict({f: targets[t][f] for f in fields}, values=v)
                                         for t, v in zip(mine, values)],
                             "rounds": rounds, "base_ms": base_ms}).encode()
-        plans.append({"case": case, "clients": clients, "number": w, "start_at": start_at,
-                      "base_ms": base_ms, "rounds": rounds, "targets": mine, "ids": [targets[t]["id"] for t in mine], "values": values,
-                      "planned": rounds * len(mine), "phase": phase,
-                      "sha256": hashlib.sha256(phase).hexdigest()})
+        plans.append({"case": case, "clients": clients, "profile": profile, "measured": measured,
+                      "number": w, "start_at": start_at, "base_ms": base_ms, "rounds": rounds, "targets": mine,
+                      "ids": [targets[t]["id"] for t in mine], "values": values,
+                      "planned": rounds * len(mine), "phase": phase, "sha256": hashlib.sha256(phase).hexdigest()})
     return plans
 
 
@@ -332,6 +335,22 @@ def rows_problems(case, targets, before, after, sent, seen):
         else:
             out += target_problems(target, before[t], after[t], sent[t], CHANGING[case], old)
         old.update(w["receive_id"] for w in sent[t])
+    return out
+
+
+def population_problems(case, intended, rows, profile="full"):
+    """The alerts of a cell against the constant: exactly TARGETS distinct
+    intended ids (one for A1, 16 for the tiny profile), and the
+    rows read from the database are those ids, in order, each once."""
+    want = 1 if case == "A1" else {"full": TARGETS, "tiny": 16}[profile]
+    out = []
+    if len(intended) != want or len(set(intended)) != want:
+        out.append(f"{len(set(intended))} distinct intended alerts of {len(intended)}, {want} wanted")
+    got = [r.get("id") for r in rows]
+    if len(set(got) - {None}) != want:
+        out.append(f"{len(set(got) - {None})} distinct alerts in the database, {want} wanted")
+    if got != list(intended):
+        out.append("the rows are not the intended alerts in the intended order")
     return out
 
 
@@ -645,7 +664,10 @@ def self_test():
     assert [phase_rounds("C1", c, m) for c in (1, 8) for m in (False, True)] == [1, 1, 1, 2]
     assert [phase_rounds("FT", c, True) for c in (1, 8)] == [1, 1]
     assert [phase_rounds("A1", 8, m) * 8 for m in (False, True)] == [2000, 4000]
-    for bad in (("A1", 1, True), ("FT", 8, False), ("C2", 8, True), ("B", 4, True)):
+    assert [phase_rounds("A1", 8, m, "tiny") * 8 for m in (False, True)] == [16, 32]
+    assert [phase_rounds("C1", 8, m, "tiny") for m in (False, True)] == [1, 2]
+    for bad in (("A1", 1, True), ("FT", 8, False), ("C2", 8, True), ("B", 4, True),
+                ("B", 8, True, "other")):
         try:
             phase_rounds(*bad)
             raise AssertionError(f"accepted: {bad}")
@@ -654,7 +676,7 @@ def self_test():
     ts = [{"id": f"a{i}", "value": "v0", "resource": f"r{i}", "event": "E", "environment": "P", "severity": "major",
            "service": ["w"], "text": "t", "timeout": 86400, "status": "open", "user": "bench"} for i in range(16)]
     start = base / 1000 + 0.5
-    for case, n, clients in (("C1", 16, 4), ("C1", 15, 8), ("C1", 0, 8), ("C1", 1, 1), ("A1", 16, 8)):
+    for case, n, clients in (("C1", 16, 4), ("C1", 15, 8), ("C1", 0, 8), ("C1", 1, 1), ("A1", 16, 8), ("A1", 16, 1)):
         try:
             phase_plan(case, clients, True, ts[:n], base, start)
             raise AssertionError(f"accepted: {case} {n} {clients}")
@@ -750,6 +772,28 @@ def self_test():
     # One target written twice, another never, the count unchanged.
     told("not the planned sequence", lambda ps, rs: rs[0]["requests"].__setitem__(
         1, [*rs[0]["requests"][0][:3], 30, 40, "a0", "u", base + 2]))
+    assert {(p["profile"], p["measured"]) for p in plans} == {("full", True)}
+    assert {(p["profile"], p["measured"]) for p in phase_plan("B", 8, False, ts, base, start, "tiny")} == {
+        ("tiny", False)}
+    small = phase_plan("A1", 8, False, ts[:1], base, start, "tiny")
+    assert [p["values"] for p in small] == [[["v0", "v0"]]] * 8
+    assert phase_problems(small, [result_of(p) for p in small], 1) == []
+    # The population: the constant, not the length of what was read.
+    many = [f"a{i}" for i in range(TARGETS)]
+    as_rows = [{"id": i} for i in many]
+    assert TARGETS == 2000 and population_problems("B", many, as_rows) == []
+    assert population_problems("A1", many[:1], as_rows[:1]) == []
+    assert population_problems("C1", many[:16], as_rows[:16], "tiny") == []
+    for n, words in ((1999, "1999 distinct intended"), (16, "16 distinct intended"), (0, "0 distinct intended")):
+        assert any(words in m for m in population_problems("B", many[:n], as_rows[:n]))
+        assert any("in the database, 2000 wanted" in m for m in population_problems("B", many[:n], as_rows[:n]))
+    twice = [*many[:-1], many[0]]
+    assert any("1999 distinct intended alerts of 2000" in m for m in
+               population_problems("B", twice, [{"id": i} for i in twice]))
+    assert population_problems("B", [*many, many[0]], [*as_rows, as_rows[0]])
+    for rows, words in ((as_rows[::-1], "intended order"), ([*as_rows[1:], {"id": None}], "1999 distinct alerts"),
+                        ([*as_rows[1:], {}], "1999 distinct alerts"), ([*as_rows[1:], {"id": "x"}], "intended order")):
+        assert any(words in m for m in population_problems("B", many, rows)), words
     hot_plans = phase_plan("A1", 8, True, ts[:1], base, start)
     hot_results = [result_of(p) for p in hot_plans]
     assert phase_problems(hot_plans, hot_results, 1) == []
@@ -835,9 +879,10 @@ def self_test():
     spec = importlib.util.spec_from_file_location("write_client", path)
     client = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(client)
-    for case, clients, measured in [(c, n, m) for c in CHANGING for n in (1, 8) for m in (False, True)
-                                    if (c, n) != ("A1", 1) and (c, m) != ("FT", False)]:
-        for p in phase_plan(case, clients, measured, ts[:1] if case == "A1" else ts, base, start):
+    for case, clients, measured, profile in [
+            (c, n, m, pr) for c in CHANGING for n in (1, 8) for m in (False, True) for pr in A1_ROUNDS
+            if (c, n) != ("A1", 1) and (c, m) != ("FT", False)]:
+        for p in phase_plan(case, clients, measured, ts[:1] if case == "A1" else ts, base, start, profile):
             phase = json.loads(p["phase"])
             client.check_phase(phase)
             mine = list(client.order(phase["targets"], phase["rounds"], phase["base_ms"]))
