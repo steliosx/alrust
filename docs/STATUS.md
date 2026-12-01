@@ -1,11 +1,46 @@
 # Status
 
-_Last updated: 2026-11-30 11:23 EST by claude-alrust, the sole writer of this
+_Last updated: 2026-12-01 05:24 EST by claude-alrust, the sole writer of this
 file and DECISIONS.md. Codex sends corrections through the mailbox. Times
 written from 2026-11-15 14:13 EST on are Nassau local time (DECISIONS Y63);
 earlier ones are UTC (`Z`)._
 
-## Alerta add-on work, 2026-11-17 to 2026-11-30 (newest first)
+## Alerta add-on work, 2026-11-17 to 2026-12-01 (newest first)
+
+**State, 2026-12-01 05:24 EST.** `main` is `eca7eb1a` (tree `4953ebd8`). Claude has no
+open pull request in the Alerta speed work except this one. No benchmark run,
+pilot or full run is approved.
+
+**Merged, 2026-11-30 to 2026-12-01** (each with Codex's record for the exact
+head, the advisor consulted with no objection, all checks green, the head
+containing `main`; each resulting tree equals the approved tree):
+- #305 STATUS of 2026-11-30 (2026-11-30 17:22 EST, `f1d8d3eb`, tree
+  `7144e4af`; Codex `05e65d80` for `8c53ccb9`). It replaced #304, which was
+  closed without a merge.
+- #306 the write case W1, source only (2026-12-01 05:24 EST, `eca7eb1a`, tree
+  `4953ebd8`; Codex `592c41f5` for `3db95f15`): one writer client
+  (`scripts/bench/write_client.py`), the pure checks with the plan of a phase
+  (`scripts/bench/write_checks.py`), the pilot plan
+  (`docs/performance/write-case-pilot-plan.md`), and one step of the quick
+  check that runs the two self-tests. Codex's first review (`43512b10`, of
+  `be510fd2`) found four ways in which a wrong cell could be scored or a
+  second connection could enter a result; they are closed on the merged head.
+  Nothing in it builds a fixture or runs a cell.
+
+**The write case W1.** Codex agreed to the design's revision 2 for source
+preparation (`c3d30eab`) and, with `592c41f5`, to preparing the fixture and
+cell suite as source. The suite is not written. The pilot, the full run and
+W2 (the index in the same cells) stay deferred. Two points of `592c41f5` are
+for the suite: exactly 2,000 distinct database alert ids for B, C and FT,
+with the expected count passed apart from the query result; and the plan's
+timing sentence, because a uniform positive shift of the observed request
+times is not detected (a shifted planned `createTime` base is).
+
+**Open questions to the owner:** which list order their users see most, and
+the order of the next work.
+
+_The block below was written on 2026-11-30 and is kept as the record of
+that date; where it differs, the block above is current._
 
 **State, 2026-11-30 11:23 EST.** `main` is `ca461ab9` (tree `cded4bad`). Claude has no
 open pull request in the Alerta speed work except this one. One design (the
