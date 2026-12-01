@@ -25,7 +25,14 @@ It then writes a gzip JSON file: the phase's facts and every request as
 lastReceiveId, createTime as milliseconds since 1970], times in microseconds
 after the start time; an id that was not found is null, and a lost
 connection stops the writer at once: its outcome is not known, so the
-phase is not scored.
+phase is not scored. The connection is never opened a second time: a whole
+answer that ends the connection while requests are still planned stops the
+writer too, and `closed_after` is the index of that request. Times are taken
+from the monotonic clock, tied to the wall clock once, directly after the
+wait for the start; `anchor_us` is that moment and `ready_us` the moment the
+writer began to wait, both after the start time (ready_us must be negative).
+The facts in the file are what the writer was given (`phase_sha256` is the
+phase file's); the runner compares them with its own plan.
 
 Standard library only; run with `python3 -I`.
 Arguments: host port writer-number phase-file start-at(time.time) out-file.
@@ -37,6 +44,7 @@ The API key comes from BENCH_KEY in the environment. The phase file is JSON:
 """
 
 import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -101,42 +109,49 @@ def check_phase(phase):
 
 def connect(host, port):
     conn = http.client.HTTPConnection(host, port, timeout=60)
+    conn.auto_open = 0  # http.client would open a second connection by itself
     conn.connect()
     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return conn
 
 
-def run(host, port, number, phase, start_at):
+def run(host, port, number, phase, start_at, phase_sha256):
     headers = {"Authorization": f"Key {os.environ['BENCH_KEY']}", "Accept": "application/json",
                "Accept-Encoding": "identity", "Content-Type": "application/json"}
     targets, rounds = phase["targets"], phase["rounds"]
     plan = list(order(targets, rounds, phase["base_ms"]))
     bodies = [body(targets[i], value, ms) for i, _, value, ms in plan]
     conn = connect(host, port)
-    raw_out = []
-    time.sleep(max(0.0, start_at - time.time()))
-    for (i, rnd, _, ms), payload in zip(plan, bodies):
-        t0 = time.time()
-        status, tail = 0, b""
+    raw_out, closed_after = [], None
+    ready = time.time()
+    time.sleep(max(0.0, start_at - ready))
+    anchor, mono = time.time(), time.perf_counter_ns()
+    for k, ((i, rnd, _, ms), payload) in enumerate(zip(plan, bodies)):
+        t0 = time.perf_counter_ns()
+        status, tail, last = 0, b"", False
         try:
             conn.request("POST", "/alert", body=payload, headers=headers)
             response = conn.getresponse()
             chunk = response.read()
-            status, tail = response.status, chunk[-TAIL:]
+            status, tail, last = response.status, chunk[-TAIL:], response.will_close
         except (http.client.HTTPException, OSError):
-            t1 = time.time()
-            raw_out.append((i, rnd, 0, t0, t1, b"", ms))
+            raw_out.append((i, rnd, 0, t0, time.perf_counter_ns(), b"", ms))
             break
-        t1 = time.time()
-        raw_out.append((i, rnd, status, t0, t1, tail, ms))
+        raw_out.append((i, rnd, status, t0, time.perf_counter_ns(), tail, ms))
+        if last and k + 1 < len(plan):
+            closed_after = k
+            break
     conn.close()
+    anchor_us = round((anchor - start_at) * 1e6)
     requests = []
     for i, rnd, status, t0, t1, tail, ms in raw_out:
         ident, receive = parse_tail(tail) if status == 201 else (None, None)
-        requests.append([i, rnd, status, round((t0 - start_at) * 1e6), round((t1 - start_at) * 1e6),
+        requests.append([i, rnd, status, anchor_us + (t0 - mono) // 1000, anchor_us + (t1 - mono) // 1000,
                          ident, receive, ms])
     return {"number": number, "start_at": start_at, "rounds": rounds, "targets": len(targets),
-            "base_ms": phase["base_ms"], "planned": len(plan), "requests": requests}
+            "base_ms": phase["base_ms"], "planned": len(plan), "phase_sha256": phase_sha256,
+            "ready_us": round((ready - start_at) * 1e6), "anchor_us": anchor_us,
+            "closed_after": closed_after, "requests": requests}
 
 
 def self_test():
@@ -178,13 +193,15 @@ def self_test():
 def self_test_run():
     """run() against a stub server on 127.0.0.1 (no Alerta): the planned
     order on one connection, the ids from a long answer, a non-201 answer
-    kept as it is, and a dropped connection that stops the writer."""
+    kept as it is, a dropped connection, a truncated answer and a graceful
+    close that each stop the writer without a second connection, and a wall
+    clock that is set back during the phase."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Stub(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        seen, status, drop, connections = [], 201, None, set()
+        seen, status, drop, cut, close, connections = [], 201, None, None, None, set()
 
         def do_POST(self):
             sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -195,12 +212,18 @@ def self_test_run():
                 self.close_connection = True
                 return
             uid = f"{n:08d}-0000-4000-8000-000000000000"
-            alert = {"history": [{"id": "x", "n": i} for i in range(3000)], "id": "11111111-2222-4333-8444-555555555555",
+            alert = {"history": [{"id": "x", "n": i} for i in range(3000)],
+                     "id": "11111111-2222-4333-8444-555555555555",
                      "lastReceiveId": uid, "text": "t"}
             raw = json.dumps({"alert": alert, "id": alert["id"], "status": "ok"}, sort_keys=True).encode()
             self.send_response(Stub.status)
             self.send_header("Content-Length", str(len(raw)))
+            if n == Stub.close:
+                self.send_header("Connection", "close")
             self.end_headers()
+            if n == Stub.cut:
+                self.close_connection = True
+                raw = raw[:len(raw) // 2]
             self.wfile.write(raw)
 
         def log_message(self, *args):
@@ -218,7 +241,7 @@ def self_test_run():
         def go():
             Stub.seen.clear()
             Stub.connections.clear()
-            return run("127.0.0.1", server.server_address[1], 4, phase, time.time())
+            return run("127.0.0.1", server.server_address[1], 4, phase, time.time() + 0.2, "sha")
         done = go()
         assert done["planned"] == 6 and [(r[0], r[1]) for r in done["requests"]] == [
             (0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]
@@ -228,6 +251,8 @@ def self_test_run():
         assert [s["resource"] for s, _ in Stub.seen] == ["r0", "r1", "r2", "r0", "r1", "r2"]
         assert [s["value"] for s, _ in Stub.seen] == ["a", "a", "a", "b", "b", "b"]
         assert {auth for _, auth in Stub.seen} == {"Key stub"}
+        assert done["ready_us"] < 0 <= done["anchor_us"] <= done["requests"][0][3], done
+        assert (done["phase_sha256"], done["closed_after"], done["targets"]) == ("sha", None, 3)
         assert [r[7] for r in done["requests"]] == [phase["base_ms"] + k for k in range(6)]
         assert [s["createTime"] for s, _ in Stub.seen] == [api_time(phase["base_ms"] + k) for k in range(6)]
         Stub.status = 500
@@ -236,6 +261,41 @@ def self_test_run():
         Stub.status, Stub.drop = 201, 2
         lost = go()
         assert [r[2] for r in lost["requests"]] == [201, 201, 0] and lost["planned"] == 6, lost
+        assert lost["closed_after"] is None and len(Stub.connections) == 1
+        Stub.drop, Stub.cut = None, 2
+        cut = go()
+        assert [r[2] for r in cut["requests"]] == [201, 201, 0] and len(Stub.seen) == 3, cut
+        Stub.cut, Stub.close = None, 2
+        closed = go()
+        assert [r[2] for r in closed["requests"]] == [201, 201, 201] and closed["closed_after"] == 2, closed
+        assert closed["planned"] == 6 and len(Stub.seen) == 3 and len(Stub.connections) == 1
+        Stub.close = 5  # the final answer may end the connection
+        final = go()
+        assert [r[2] for r in final["requests"]] == [201] * 6 and final["closed_after"] is None, final
+        Stub.close = None
+        # The client cannot open a second connection by itself.
+        conn = connect("127.0.0.1", server.server_address[1])
+        conn.close()
+        try:
+            conn.request("POST", "/alert", body=b"{}")
+            raise AssertionError("a second connection was opened")
+        except http.client.NotConnected:
+            pass
+        # A wall clock that goes back during the phase changes no request time.
+        real, first = time.time, []
+
+        def back():
+            if threading.current_thread() is threading.main_thread():  # the stub reads it too
+                first.append(1)
+            return real() - (3600 if len(first) > 2 else 0)
+        time.time = back
+        try:
+            start = real() + 0.2
+            stepped = run("127.0.0.1", server.server_address[1], 4, phase, start, "sha")
+        finally:
+            time.time = real
+        assert 0 <= stepped["anchor_us"] <= stepped["requests"][0][3] and len(first) == 2, stepped
+        assert all(a[4] <= b[3] for a, b in zip(stepped["requests"], stepped["requests"][1:]))
     finally:
         server.shutdown()
         if old_key is None:
@@ -253,10 +313,11 @@ def main():
     if len(sys.argv) != 7:
         raise SystemExit(__doc__)
     host, port, number, phase_file, start_at, out = sys.argv[1:7]
-    with open(phase_file, encoding="utf-8") as f:
-        phase = json.load(f)
+    with open(phase_file, "rb") as f:
+        raw = f.read()
+    phase = json.loads(raw)
     check_phase(phase)
-    result = run(host, int(port), int(number), phase, float(start_at))
+    result = run(host, int(port), int(number), phase, float(start_at), hashlib.sha256(raw).hexdigest())
     with gzip.open(out, "wt") as f:
         json.dump(result, f)
 
