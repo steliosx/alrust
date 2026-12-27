@@ -4,8 +4,9 @@ Use standard GitHub-hosted Ubuntu 24.04 runners for project execution. The
 nine existing manual workflow paths retain their historical filenames.
 Run them in Actions using **Run workflow** on a reviewed ref after the change
 reaches the default branch. A PR touching one of these definitions or its
-listed helpers also exercises that workflow. The ordinary CI suite remains
-independent. No private queue, local service, VPN or external runner is needed.
+listed helpers also exercises that workflow. The credential-persistence
+variants run only for dispatches and same-repository PRs. The ordinary
+CI suite remains independent. No private queue, local service, VPN or external runner is needed.
 
 | Workflow suffix | Behavior on hosted runners |
 | --- | --- |
