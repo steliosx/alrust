@@ -1,38 +1,35 @@
-name: Forgehold conformance unit tests, shard rest-fz (Python 3.12)
+name: Hosted conformance shard / rest-fz
 
-# Forgehold lane profile, phase 2 (FH-ALRUST-CONF-UNIT-1): one of the shards
-# of ci.yml's conformance-unit job, run inside one Forgehold micro-VM. Same
-# checkout shape, setup-python pin, hashed wheel-only lock and pytest command
-# as ci.yml, through .github/scripts/conformance-unit.sh, which defines the
-# shards; together they are exactly conformance/tests/unit. No PostgreSQL, no
-# reference server, no build. Each stage's RQ_JSON line comes from
-# forgehold-stage.sh after the command succeeds. The job timeout is 5 minutes;
-# the script bounds the pip install (90 s) and the tests (240 s). Checkout,
-# setup-python and venv creation have no extra bound, and whether the whole
-# job fits the lane's episode budget is for that lane to qualify.
-
+# Keep the historical workflow path. Only GitHub-hosted execution
+# is supported. This run cannot qualify a private runner or its isolation.
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/forgehold-cu-rest-fz.yml
+      - .github/scripts/conformance-unit.sh
+      - .github/scripts/forgehold-bind.sh
+      - .github/scripts/forgehold-stage.sh
 
 permissions:
   contents: read
 
 jobs:
-  forgehold-cu-rest-fz:
-    name: forgehold-cu-rest-fz
-    runs-on: [self-hosted, Linux, X64, forgehold]
+  hosted-cu-rest-fz:
+    name: hosted-cu-rest-fz
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0 (Node24)
         with:
           submodules: false
           persist-credentials: false
-      - name: Bind the checkout to the dispatched commit (GITHUB_SHA must equal HEAD)
-        run: .github/scripts/forgehold-bind.sh forgehold-cu-rest-fz
+      - name: Bind the checkout to the event commit (GITHUB_SHA must equal HEAD)
+        run: .github/scripts/forgehold-bind.sh hosted-cu-rest-fz
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (Node24)
         with:
           python-version: "3.12"
       - name: Locked test environment
-        run: .github/scripts/forgehold-stage.sh forgehold-cu-rest-fz locked-env .github/scripts/conformance-unit.sh install
+        run: .github/scripts/forgehold-stage.sh hosted-cu-rest-fz locked-env .github/scripts/conformance-unit.sh install
       - name: Unit tests (rest-fz)
-        run: .github/scripts/forgehold-stage.sh forgehold-cu-rest-fz unit-tests .github/scripts/conformance-unit.sh test rest-fz
+        run: .github/scripts/forgehold-stage.sh hosted-cu-rest-fz unit-tests .github/scripts/conformance-unit.sh test rest-fz
