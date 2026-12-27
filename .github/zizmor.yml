@@ -3,10 +3,13 @@
 # forgehold-actions-compat.yml checks out with persisted credentials on
 # purpose at these two steps (variants v1 and v4): it exists to test the
 # checkout variants that ci.yml and executing.yml use, and it uploads no
-# artifact. The entries are bound to the line numbers, so a change to that
-# file that moves the steps brings the findings back for a new decision.
+# artifact. Reassessed for hosted dispatch and same-repository PRs only.
+# Both variants check for the persisted header without printing its value.
+# The token has contents: read only, no secrets are passed, and the hosted
+# runner is discarded after the job. The other checkouts disable persistence.
+# Reassess if a step moves or the trust, permissions or outputs change.
 rules:
   artipacked:
     ignore:
-      - forgehold-actions-compat.yml:39
-      - forgehold-actions-compat.yml:55
+      - forgehold-actions-compat.yml:32
+      - forgehold-actions-compat.yml:48
