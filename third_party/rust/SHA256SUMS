@@ -12,11 +12,12 @@ aaf71532e3b8934f962f2550d693fd112021edbe4ecfcd7374598863d5a00195  third_party/ru
 a7ccdcf4b4508862b81b36f5c6bea7e85714d71c5fabe3568b5c895fbfb23e7b  third_party/rust/excerpts/axum-0.8.9/src/extract/ws.rs.L749-770.txt
 0c05f09c852017244876b6a2b96e1978a69c132247f434697265871a0d2480d8  third_party/rust/excerpts/chrono-0.4.45/src/format/parse.rs.L1-2.txt
 9e752188d388918985f0d152d553c7d237d858a9dc2e51b97cb1b20e6c15ec7a  third_party/rust/excerpts/futures-channel-0.3.34/src/mpsc/queue.rs.L1-26.txt
+5822e59f88392b4a35965134c4c974e475959ebc625f140e42b1f39ba2495cc7  third_party/rust/excerpts/serde_json-1.0.157/src/lexical/mod.rs.L1-9.txt
 cde86e9dcd1f108afcd2967ec61b39562f37e14663ef6ecceb1d18e87b93b7fb  third_party/rust/excerpts/tower-0.5.3/src/load/peak_ewma.rs.L38-43.txt
 e4c82b854ec22d96d4c41fabde629bd2bb08624ce44531dd47eb5c9243514595  third_party/rust/excerpts/tracing-subscriber-0.3.23/src/fmt/time/datetime.rs.L1-193.txt
 ed2c9b62db5ebdcd63a6f7639b1c258d268a866acdc18857d1143d4d15276df7  third_party/rust/excerpts/uuid-1.28.0/src/rng.rs.L212-245.txt
 c92a0616b838eab43a5946d58eac73a4fcde09de377de4bbdca423d523a734a4  third_party/rust/excerpts/whoami-1.6.1/README.md.L75-75.txt
-dc4743dcad64e6b83fa972800e289c12689054d3e17021726cb0247eb3362d7c  third_party/rust/manifest.json
+a383e28444f173c8540febe67a0fb15e35eb1dadf7cc3d3639d8a1131e549c1e  third_party/rust/manifest.json
 20fe7b00e904ed690e3b9fd6073784d3fc428141dbd10b81c01fd143d0797f58  third_party/rust/texts/allocator-api2-0.2.21/LICENSE-APACHE
 36516aefdc84c5d5a1e7485425913a22dbda69eb1930c5e84d6ae4972b5194b9  third_party/rust/texts/allocator-api2-0.2.21/LICENSE-MIT
 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a  third_party/rust/texts/anyhow-1.0.104/LICENSE-APACHE

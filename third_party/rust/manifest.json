@@ -4999,6 +4999,19 @@
       ],
       "texts": [
         {
+          "archive_member": "serde_json-1.0.157/src/lexical/mod.rs",
+          "bytes": 537,
+          "line_end": 9,
+          "line_start": 1,
+          "path": "excerpts/serde_json-1.0.157/src/lexical/mod.rs.L1-9.txt",
+          "selection": "literal contiguous original-byte line excerpt; comments retained",
+          "sha256": "5822e59f88392b4a35965134c4c974e475959ebc625f140e42b1f39ba2495cc7",
+          "whole_member": {
+            "bytes": 1059,
+            "sha256": "ace2ccea2cd541f019a84b9eeb3b9ecd88daf6bccbe9edf0eac00b62704f47c4"
+          }
+        },
+        {
           "archive_member": "serde_json-1.0.157/LICENSE-APACHE",
           "bytes": 9723,
           "path": "texts/serde_json-1.0.157/LICENSE-APACHE",
