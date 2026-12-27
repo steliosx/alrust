@@ -1,0 +1,50 @@
+name: Review the five locked notice updates
+
+on:
+  pull_request:
+    branches: [claude/deps-serde-yanked-20261227]
+    paths:
+      - .github/scripts/notice-candidate-309.py
+      - .github/workflows/notice-candidate-309.yml
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.sha == '374ceeb3c34a87f9515cfaf1b103e8b255608673'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          submodules: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.100.0"
+      - name: Produce a review patch using only public locked inputs
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git diff --exit-code 374ceeb3c34a87f9515cfaf1b103e8b255608673 HEAD -- . ':!.github/scripts/notice-candidate-309.py' ':!.github/workflows/notice-candidate-309.yml'
+          python3 -I .github/scripts/notice-candidate-309.py
+      - name: Validate in a separate ephemeral tree
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/projection" 374ceeb3c34a87f9515cfaf1b103e8b255608673
+          cd "$RUNNER_TEMP/projection"
+          git apply --check --index "$RUNNER_TEMP/candidate/notice.patch"
+          git apply --index "$RUNNER_TEMP/candidate/notice.patch"
+          .github/scripts/check-notice-corpus.sh
+          git diff --cached --stat
+          cd "$RUNNER_TEMP/candidate"
+          sha256sum notice.patch selection.json review.json > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: notice-review-374ceeb3
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 7
