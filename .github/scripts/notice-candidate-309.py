@@ -10,7 +10,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tarfile
 import tomllib
@@ -55,21 +54,33 @@ def graph(locked, wanted):
     # Collect each role independently, including repeated proc-macro subtrees.
     cmd = ["cargo", "+1.100.0", "tree", "--locked", "-p", "alrust-server",
            "--target", TARGET, "--edges", "normal,build", "--no-dedupe",
-           "--charset", "ascii", "--format", "{p}|{f}"]
+           "--charset", "ascii", "--color", "never", "--format",
+           "::node::{p}::flags::{f}::end::"]
     tree = run(*cmd).decode()
     features = collections.defaultdict(lambda: collections.defaultdict(set))
     stack = []
     for line in tree.splitlines():
-        if line.endswith("[build-dependencies]"):
+        if not line.strip():
+            continue
+        if line.rstrip().endswith("[build-dependencies]"):
             level = line.index("[build-dependencies]") // 4
             stack = stack[:level + 1]
             require(len(stack) == level + 1, "unexpected build boundary")
             stack[level] = "host"
             continue
-        row = re.fullmatch(r"((?:\|   |    )*)([|`]-- )?([\w-]+) v([^ |]+)([^|]*)\|(.*)", line)
-        require(row, "unexpected cargo tree format")
-        pad, edge, name, version, hint, flags = row.groups()
-        depth = len(pad) // 4 + bool(edge)
+        # Frame data separately from the graph drawing. Validate every level.
+        pad, found, values = line.partition("::node::")
+        require(found and values.endswith("::end::"),
+                "unframed row " + repr(line[:110]))
+        require(len(pad) % 4 == 0 and set(pad) <= set(" |`-+"),
+                "unexpected indentation " + repr(pad[:100]))
+        depth = len(pad) // 4
+        label, sep, flags = values.removesuffix("::end::").partition("::flags::")
+        fields = label.split(maxsplit=2)
+        require(sep and len(fields) >= 2 and fields[1].startswith("v"),
+                "unrecognized package field " + repr(label[:85]))
+        name, version = fields[0], fields[1][1:]
+        hint = " " + fields[2] if len(fields) > 2 else ""
         require(depth <= len(stack), "discontinuous dependency depth")
         stack = stack[:depth]
         role = "host" if "proc-macro" in hint or "host" in stack else "target"
